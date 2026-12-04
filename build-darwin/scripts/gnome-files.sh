@@ -1,8 +1,12 @@
 #!/bin/bash
 # Configure the tree $ROOT that mkgnome.sh installed GNOME into, for UML:
 # busybox init (a root shell on tty0, the UML console), the mounts and
-# daemons GNOME needs, and a user "gnome" whose headless GNOME session is
-# served over RDP on port 3389 (username and password: RDP_USER, RDP_PASS).
+# daemons GNOME needs, and a user "gnome" (username and password: RDP_USER,
+# RDP_PASS) whose headless GNOME session, started at boot, is served over
+# RDP on port 3389; sshd on port 22.
+#
+# No GDM login screens: GNOME's remote login needs gnome-remote-desktop's
+# --system and --handover modes, which Alpine builds it without (systemd).
 set -e
 R=${ROOT:?}
 # commands run in the chroot need Alpine's PATH, not the build host's
@@ -27,7 +31,11 @@ cat > $R/etc/inittab <<'EOF'
 ::sysinit:/sbin/ifup lo
 ::sysinit:/bin/sh -c '[ ! -e /sys/class/net/vec0 ] || /sbin/ifup vec0'
 ::sysinit:/bin/sh -c 'mkdir -p /run/dbus && /usr/bin/dbus-daemon --system'
+::sysinit:/sbin/syslogd
 ::once:/usr/local/sbin/gnome-rdp
+# sshd in the foreground: started by init itself, a daemonizing sshd
+# hangs init (UML bug, under investigation)
+::respawn:/usr/sbin/sshd -D
 tty0::respawn:/bin/sh -l
 ::shutdown:/bin/umount -a -r
 EOF
@@ -46,6 +54,10 @@ chroot $R sh -c 'getent passwd gnome-remote-desktop >/dev/null ||
 		-G nogroup gnome-remote-desktop' || true
 chroot $R adduser -D -g "GNOME" $RDP_USER
 for g in video input audio; do chroot $R addgroup $RDP_USER $g; done
+# a password, for ssh
+echo "$RDP_USER:$RDP_PASS" | chroot $R chpasswd
+# sshd: its host keys made now, not at each boot
+chroot $R ssh-keygen -A
 
 mkdir -p $R/usr/local/sbin
 # as root: the user's runtime directory, then the session

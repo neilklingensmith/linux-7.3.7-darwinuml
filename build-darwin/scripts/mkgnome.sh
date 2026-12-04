@@ -14,9 +14,10 @@ TAR=alpine-minirootfs-$VER-aarch64.tar.gz
 PKGS="dbus dbus-x11 gnome-shell gnome-session gnome-settings-daemon
   gnome-remote-desktop gnome-console pipewire wireplumber mesa-dri-gallium
   adwaita-icon-theme font-cantarell font-dejavu openssl
-  gdm polkit-common fuse3"
+  gdm polkit-common fuse3 openssh-server"
 # gdm and polkit-common: gnome-shell needs their typelibs (gdm is not run);
-# fuse3: gnome-remote-desktop's clipboard is a FUSE mount (fusermount3)
+# fuse3: gnome-remote-desktop's clipboard is a FUSE mount (fusermount3);
+# openssh-server: ssh in (run-gnome.sh forwards the Mac's port 2222 to it)
 D=$(cd "$(dirname "$0")" && pwd)
 
 ssh gentoovm "mkdir -p /tmp/gnome; cd /tmp/gnome;

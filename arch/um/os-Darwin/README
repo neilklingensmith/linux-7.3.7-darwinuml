@@ -104,6 +104,9 @@ gnome/gnome; gnome-files.sh holds the setup), which gives each client a
 virtual monitor of its window's size.  build-darwin/scripts/run-gnome.sh boots it (4G) with port
 3389 forwarded; after about a minute connect with
   sdl-freerdp /v:localhost /u:gnome /p:gnome /cert:ignore
+and ssh in with "ssh -p 2222 gnome@localhost" (password gnome).  There
+are no GDM login screens: GNOME's remote login needs gnome-remote-desktop's
+--system and --handover modes, which Alpine builds it without.
 The console stays a root shell; the session's log is
 /var/log/gnome-rdp.log.
 

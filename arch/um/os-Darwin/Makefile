@@ -10,9 +10,10 @@ KCOV_INSTRUMENT                := n
 obj-y = kshim.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o \
 	process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
 	umid.o util.o skas/
+obj-$(CONFIG_UML_NET_VECTOR) += vector_user.o
 
 USER_OBJS := elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o \
 	process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
-	umid.o util.o
+	umid.o util.o vector_user.o
 
 include $(srctree)/arch/um/scripts/Makefile.rules

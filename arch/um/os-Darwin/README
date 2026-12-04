@@ -59,6 +59,23 @@ build-darwin/alpine.img (Alpine aarch64 minirootfs, busybox init with a
 shell on the console); then, in build-darwin,
   ./linux mem=128M ubd0=alpine.img root=/dev/ubda
 
+Networking: the vector driver (CONFIG_UML_NET_VECTOR) with a host side of
+its own, vector_user.c here.  macOS has none of the Linux transports (tun,
+AF_PACKET, ...), so a network device is a datagram socket carrying one
+Ethernet frame per datagram, and a program at the other end does the
+networking:
+  vec0:transport=unixgram,dst=PATH[,src=PATH][,mac=MAC]
+	an AF_UNIX datagram socket connected to PATH (vfkit's protocol)
+  vec0:transport=fd,fd=N
+	a datagram socket UML inherits as descriptor N
+The program used is gvproxy (gvisor-tap-vsock): user-mode NAT, DHCP, DNS
+and TCP/UDP port forwarding, no root needed.  build-darwin/scripts/
+build-gvproxy.sh builds build-darwin/gvproxy from source; then
+build-darwin/scripts/run-net.sh starts it, runs UML with vec0 on it and
+stops it afterwards; FWD="8022:22" forwards 127.0.0.1:8022 to port 22 in
+UML.  Inside, vec0 gets 192.168.127.2 by DHCP; the gateway and DNS server
+is 192.168.127.1, and 192.168.127.254 is the Mac's localhost.
+
 Building: see build-darwin/scripts (kbuild-vm.sh builds vmlinux in a Linux
 VM, fetch.sh copies its products back, then
   make -f arch/um/os-Darwin/host/Makefile KOBJ=build-darwin

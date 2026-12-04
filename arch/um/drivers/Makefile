@@ -7,6 +7,10 @@
 # in to pcap.o
 
 vector-objs := vector_kern.o vector_user.o vector_transports.o
+ifdef CONFIG_UML_HOST_DARWIN
+# the host side is arch/um/os-Darwin/vector_user.c
+vector-objs := vector_kern.o vector_transports.o
+endif
 mconsole-objs := mconsole_kern.o mconsole_user.o
 hostaudio-objs := hostaudio_kern.o
 ubd-objs := ubd_kern.o ubd_user.o
@@ -47,7 +51,10 @@ obj-$(CONFIG_UML_PCI_OVER_VIRTIO) += virtio_pcidev.o
 obj-$(CONFIG_UML_PCI_OVER_VFIO) += vfio_uml.o
 
 # pcap_user.o must be added explicitly.
-USER_OBJS := fd.o null.o pty.o tty.o xterm.o vector_user.o
+USER_OBJS := fd.o null.o pty.o tty.o xterm.o
+ifndef CONFIG_UML_HOST_DARWIN
+USER_OBJS += vector_user.o
+endif
 CFLAGS_null.o = -DDEV_NULL=$(DEV_NULL_PATH)
 
 CFLAGS_xterm.o += '-DCONFIG_XTERM_CHAN_DEFAULT_EMULATOR="$(CONFIG_XTERM_CHAN_DEFAULT_EMULATOR)"'

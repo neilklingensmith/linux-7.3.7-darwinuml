@@ -6,6 +6,7 @@
 #
 #   FWD="HOSTPORT:UMLPORT ..."  forward 127.0.0.1:HOSTPORT to UML (TCP)
 #   MEM=128M                    UML's memory
+#   IMG=alpine.img              the root filesystem image
 #   extra arguments go to linux
 set -e
 cd /Users/neil/linux-7.3.7/build-darwin
@@ -29,5 +30,5 @@ done
 # own and the console's resize helper cannot take the terminal.
 [ -t 0 ] && set -m
 # gvproxy's DHCP gives this MAC address its static lease, 192.168.127.2
-./linux mem=${MEM:-128M} ubd0=alpine.img root=/dev/ubda \
+./linux mem=${MEM:-128M} ubd0=${IMG:-alpine.img} root=/dev/ubda \
 	vec0:transport=unixgram,dst=$D/net.sock,mac=5a:94:ef:e4:0c:ee "$@"

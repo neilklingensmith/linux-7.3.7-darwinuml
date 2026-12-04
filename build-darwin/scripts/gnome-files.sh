@@ -33,8 +33,10 @@ cat > $R/etc/inittab <<'EOF'
 ::sysinit:/bin/sh -c 'mkdir -p /run/dbus && /usr/bin/dbus-daemon --system'
 ::sysinit:/sbin/syslogd
 ::once:/usr/local/sbin/gnome-rdp
-# sshd in the foreground: started by init itself, a daemonizing sshd
-# hangs init (UML bug, under investigation)
+# sshd in the foreground, restarted by init.  "::sysinit:/usr/sbin/sshd"
+# would hang the boot: sshd started by init with no controlling tty takes
+# itself for daemonized already (OpenSSH's daemonized()), doesn't fork, and
+# init waits for it for ever.
 ::respawn:/usr/sbin/sshd -D
 tty0::respawn:/bin/sh -l
 ::shutdown:/bin/umount -a -r

@@ -19,7 +19,9 @@ set -e; mkdir -p /tmp/alpine; cd /tmp/alpine
   rm -rf root; mkdir root; tar -C root --no-same-owner -xzf $TAR
   mv root/etc/inittab root/etc/inittab.alpine
   cat > root/etc/inittab <<'EOF'
-# UML test inittab (Alpine's original: /etc/inittab.alpine)
+# UML test inittab (Alpine's original: /etc/inittab.alpine).  The shell runs
+# on tty0, the UML console, not on /dev/console: Linux never makes
+# /dev/console a controlling terminal, so a shell there has no job control.
 ::sysinit:/bin/mount -t proc proc /proc
 ::sysinit:/bin/mount -t sysfs sysfs /sys
 ::sysinit:/bin/mount -o remount,rw /
@@ -28,7 +30,7 @@ set -e; mkdir -p /tmp/alpine; cd /tmp/alpine
 ::sysinit:/sbin/ifup lo
 ::sysinit:/bin/sh -c '[ ! -e /sys/class/net/vec0 ] || /sbin/ifup vec0'
 ::sysinit:/bin/echo "busybox init: sysinit done"
-console::respawn:/bin/sh -l
+tty0::respawn:/bin/sh -l
 ::shutdown:/bin/umount -a -r
 EOF
   echo 'uml' > root/etc/hostname

@@ -30,4 +30,4 @@ done
 [ -t 0 ] && set -m
 # gvproxy's DHCP gives this MAC address its static lease, 192.168.127.2
 ./linux mem=${MEM:-128M} ubd0=alpine.img root=/dev/ubda \
-	vec0:transport=unixgram,dst=$D/net.sock,mac=5a:94:ef:e4:0c:ee "$@" init=/sbin/init
+	vec0:transport=unixgram,dst=$D/net.sock,mac=5a:94:ef:e4:0c:ee "$@"

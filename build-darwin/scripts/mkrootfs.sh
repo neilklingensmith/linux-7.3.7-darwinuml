@@ -7,7 +7,7 @@
 # EXTRA="path ..." copies those files (paths in the VM) to /usr/local/bin.
 set -e
 VER=${VER:-3.24.4}
-SIZE=${SIZE:-256M}
+SIZE=${SIZE:-4096M}
 TAR=alpine-minirootfs-$VER-aarch64.tar.gz
 ssh gentoovm "unshare -r bash -s" <<OUTER
 set -e; mkdir -p /tmp/alpine; cd /tmp/alpine
@@ -30,7 +30,7 @@ set -e; mkdir -p /tmp/alpine; cd /tmp/alpine
 ::sysinit:/sbin/ifup lo
 ::sysinit:/bin/sh -c '[ ! -e /sys/class/net/vec0 ] || /sbin/ifup vec0'
 ::sysinit:/bin/echo "busybox init: sysinit done"
-tty0::respawn:/bin/sh -l
+tty0::respawn:/sbin/getty 38400 tty0 linux
 ::shutdown:/bin/umount -a -r
 EOF
   echo 'uml' > root/etc/hostname

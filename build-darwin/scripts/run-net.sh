@@ -23,6 +23,11 @@ for f in $FWD; do
 		http://gvproxy/services/forwarder/expose >&2
 	echo "forwarding 127.0.0.1:${f%%:*} -> UML port ${f##*:}" >&2
 done
+# On a terminal, run linux as a job of its own, as an interactive shell
+# would: its setsid() then fails and it keeps the terminal (window size
+# changes, Ctrl-C on a hung boot).  Otherwise it starts a session of its
+# own and the console's resize helper cannot take the terminal.
+[ -t 0 ] && set -m
 # gvproxy's DHCP gives this MAC address its static lease, 192.168.127.2
 ./linux mem=${MEM:-128M} ubd0=alpine.img root=/dev/ubda \
 	vec0:transport=unixgram,dst=$D/net.sock,mac=5a:94:ef:e4:0c:ee "$@"

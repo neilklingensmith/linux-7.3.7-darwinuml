@@ -243,7 +243,7 @@ int os_mem_file_map(int fd, void *virt, unsigned long long off,
 		cur |= VM_PROT_EXECUTE;
 	kr = mach_vm_map(mach_task_self(), &addr, len, 0,
 			 VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mf->entry, off,
-			 FALSE, cur, VM_PROT_ALL, VM_INHERIT_NONE);
+			 FALSE, cur, VM_PROT_ALL, VM_INHERIT_COPY);
 	if (kr != KERN_SUCCESS)
 		return kr == KERN_INVALID_ADDRESS ? -EINVAL : -ENOMEM;
 	return 0;
@@ -306,9 +306,13 @@ int __init create_mem_file(unsigned long long len)
 			"object: %s\n", len, mach_error_string(kr));
 		exit(1);
 	}
+	/*
+	 * Inherited as a copy, like any memory across fork(): helpers that
+	 * run_helper_thread() forks start on a kernel stack, which is in here.
+	 */
 	kr = mach_vm_map(mach_task_self(), &addr, size, 0, VM_FLAGS_ANYWHERE,
 			 mf->entry, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
-			 VM_PROT_ALL, VM_INHERIT_NONE);
+			 VM_PROT_ALL, VM_INHERIT_COPY);
 	if (kr != KERN_SUCCESS) {
 		os_warn("create_mem_file: cannot map the memory object: %s\n",
 			mach_error_string(kr));

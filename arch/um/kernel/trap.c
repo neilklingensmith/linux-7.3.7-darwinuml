@@ -312,6 +312,21 @@ void segv_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
  * the info in the regs. A pointer to the info then would
  * give us bad data!
  */
+#ifdef CONFIG_UML_HOST_DARWIN
+/* May the process execute at address (a VM_EXEC mapping)? */
+static bool um_exec_allowed(struct mm_struct *mm, unsigned long address)
+{
+	struct vm_area_struct *vma;
+	bool ok;
+
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, address);
+	ok = !vma || (vma->vm_flags & VM_EXEC);	/* no vma: SEGV_MAPERR below */
+	mmap_read_unlock(mm);
+	return ok;
+}
+#endif
+
 unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 		   struct uml_pt_regs *regs, void *mc)
 {
@@ -359,6 +374,19 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 		       address, ip);
 	}
 
+#ifdef CONFIG_UML_HOST_DARWIN
+	/*
+	 * An instruction fetch from memory not mapped executable (the host
+	 * mapping of a data page is not executable): an access error, which
+	 * handle_page_fault(), knowing reads and writes only, would let
+	 * repeat for ever.
+	 */
+	if (is_user && (fi.error_code & 4) &&
+	    !um_exec_allowed(current->mm, address)) {
+		err = -EFAULT;
+		si_code = SEGV_ACCERR;
+	} else
+#endif
 	if (SEGV_IS_FIXABLE(&fi))
 		err = handle_page_fault(address, ip, is_write, is_user,
 					&si_code);

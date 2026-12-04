@@ -9,7 +9,7 @@
 #include <mach/mach.h>
 
 /* A stub host process: one per UML address space (mm) */
-#define UM_STUB_KEEP 2
+#define UM_STUB_KEEP 16
 
 struct um_stub {
 	int pid;
@@ -19,7 +19,12 @@ struct um_stub {
 	unsigned long tls;	/* tpidrro_el0 last given to the stub */
 	int map_err;		/* first failed map(), reported at resume */
 	unsigned long map_err_addr;
-	/* host regions that must survive in the stub (malloc's reclaim ring) */
+	/*
+	 * Host regions left in an emptied stub: what macOS does not let a
+	 * task remove (the dyld shared region and its guard) and malloc's
+	 * reclaim ring, kept on purpose.  map() keeps UML processes off them,
+	 * unmap() leaves them alone.
+	 */
 	struct { unsigned long start, end; } keep[UM_STUB_KEEP];
 	int n_keep;
 	struct um_stub *next;
@@ -44,6 +49,27 @@ struct um_stub {
 #define UM_BRK_SET_TLS		0x600		/* | N: was msr tpidr_el0, xN */
 
 unsigned long um_patch_code(uint32_t *insn, unsigned long n);
+
+/* Add [start, end) to the stub's keep list (merging with a neighbour) */
+static inline void um_stub_keep(struct um_stub *s, unsigned long start,
+				unsigned long end)
+{
+	if (s->n_keep && s->keep[s->n_keep - 1].end >= start &&
+	    s->keep[s->n_keep - 1].start <= end) {
+		if (start < s->keep[s->n_keep - 1].start)
+			s->keep[s->n_keep - 1].start = start;
+		if (end > s->keep[s->n_keep - 1].end)
+			s->keep[s->n_keep - 1].end = end;
+	} else if (s->n_keep < UM_STUB_KEEP) {
+		s->keep[s->n_keep].start = start;
+		s->keep[s->n_keep].end = end;
+		s->n_keep++;
+	} else {
+		/* out of slots: widen the last one (keeping more is safe) */
+		if (end > s->keep[s->n_keep - 1].end)
+			s->keep[s->n_keep - 1].end = end;
+	}
+}
 
 /* Does [addr, addr + len) touch a region the stub must keep? */
 static inline int um_stub_kept(struct um_stub *s, unsigned long addr,

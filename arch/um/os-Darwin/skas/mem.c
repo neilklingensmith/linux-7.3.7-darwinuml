@@ -213,6 +213,45 @@ int map_code_ranges(struct mm_id *mm_idp, unsigned long virt,
 	return map_ranges(mm_idp, virt, len, prot, phys_fd, offset, code);
 }
 
+/*
+ * A deallocation that takes in a region the stub cannot remove fails as a
+ * whole.  The keep list (stub_keep_rest()) should hold every such region;
+ * should one turn up anyway, remove what can be removed, region by region,
+ * and keep the rest from now on.
+ */
+static kern_return_t unmap_regions(struct um_stub *s, unsigned long addr,
+				   unsigned long end)
+{
+	mach_vm_address_t a = addr;
+
+	while (a < end) {
+		mach_vm_size_t size;
+		natural_t depth = 0;
+		vm_region_submap_info_data_64_t info;
+		mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+		unsigned long s0, e0;
+		kern_return_t kr;
+
+		if (mach_vm_region_recurse(s->task, &a, &size, &depth,
+					   (vm_region_recurse_info_t) &info,
+					   &cnt) != KERN_SUCCESS || a >= end)
+			break;
+		s0 = a < addr ? addr : a;
+		e0 = a + size > end ? end : a + size;
+		kr = mach_vm_deallocate(s->task, s0, e0 - s0);
+		if (kr == KERN_PROTECTION_FAILURE) {
+			printk(UM_KERN_WARNING "skas: stub %d cannot unmap host "
+			       "region 0x%lx-0x%lx; keeping it\n", s->pid,
+			       s0, e0);
+			um_stub_keep(s, s0, e0);
+		} else if (kr != KERN_SUCCESS && kr != KERN_INVALID_ADDRESS) {
+			return kr;
+		}
+		a += size;
+	}
+	return KERN_SUCCESS;
+}
+
 int unmap(struct mm_id *mm_idp, unsigned long addr, unsigned long len)
 {
 	struct um_stub *s = mm_idp->host;
@@ -237,5 +276,7 @@ int unmap(struct mm_id *mm_idp, unsigned long addr, unsigned long len)
 		}
 	}
 	kr = mach_vm_deallocate(s->task, addr, len);
+	if (kr == KERN_PROTECTION_FAILURE)
+		kr = unmap_regions(s, addr, end);
 	return kr == KERN_INVALID_ADDRESS ? 0 : kr_to_errno(kr);
 }

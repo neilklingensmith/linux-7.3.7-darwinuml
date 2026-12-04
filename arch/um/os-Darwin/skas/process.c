@@ -845,6 +845,29 @@ static void stub_measure_floor(struct um_stub *s)
 	}
 }
 
+/* Put every region left in an emptied stub on its keep list */
+static void stub_keep_rest(struct um_stub *s)
+{
+	mach_vm_address_t addr = 0;
+
+	s->n_keep = 0;
+	for (;;) {
+		mach_vm_size_t size;
+		natural_t depth = 0;
+		vm_region_submap_info_data_64_t info;
+		mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+		if (mach_vm_region_recurse(s->task, &addr, &size, &depth,
+					   (vm_region_recurse_info_t) &info,
+					   &cnt) != KERN_SUCCESS)
+			break;
+		if (addr >= MACH_VM_MAX_ADDRESS)
+			break;
+		um_stub_keep(s, addr, addr + size);
+		addr += size;
+	}
+}
+
 /* Empty a new stub's address space and give it the stub pages */
 static uint32_t stub_page[UM_KERN_PAGE_SIZE / 4] __attribute__((aligned(16384)));
 
@@ -880,17 +903,17 @@ static int stub_setup(struct um_stub *s)
 			break;
 		if (addr >= MACH_VM_MAX_ADDRESS)
 			break;
-		if (info.user_tag == VM_MEMORY_VM_RECLAIM &&
-		    s->n_keep < UM_STUB_KEEP) {
-			s->keep[s->n_keep].start = addr;
-			s->keep[s->n_keep].end = addr + size;
-			s->n_keep++;
-		} else {
+		if (info.user_tag != VM_MEMORY_VM_RECLAIM)
 			mach_vm_deallocate(s->task, addr, size);
-		}
 		addr += size;
 	}
-	/* what is left could not be removed, or is the ring */
+	/*
+	 * What is left could not be removed, or is the ring: unmap() must not
+	 * try to remove it again.  A deallocation that takes in any of it
+	 * fails as a whole, which would leave the rest of the range mapped
+	 * (stale host mappings of pages the kernel has since moved or freed).
+	 */
+	stub_keep_rest(s);
 	stub_measure_floor(s);
 
 	/* mach_vm_write copies whole, aligned pages */

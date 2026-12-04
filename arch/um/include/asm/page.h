@@ -93,6 +93,14 @@ extern unsigned long uml_physmem;
 #include <asm-generic/memory_model.h>
 #include <asm-generic/getorder.h>
 
+/*
+ * Data (brk) mappings are executable only for READ_IMPLIES_EXEC, as on
+ * arm64 and x86, not always (the generic default).  Executable writable
+ * memory costs much on hosts without such mappings (macOS: the host
+ * mapping alternates, and while clean it is a copy).
+ */
+#define VMA_DATA_DEFAULT_FLAGS	VMA_DATA_FLAGS_TSK_EXEC
+
 #endif	/* __ASSEMBLER__ */
 
 #endif	/* __UM_PAGE_H */

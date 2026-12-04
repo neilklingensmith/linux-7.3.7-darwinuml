@@ -63,7 +63,8 @@ $(OUT)/glue_tab.c: $(OUT)/glue.S
 
 $(OUT)/glue.o: $(OUT)/glue.S
 	$(CC) $(TARGET) -c $< -o $@
-$(OUT)/glue_tab.o: $(OUT)/glue_tab.c
+# glue.S too: genglue.py writes glue_tab.c as a side effect of glue.S
+$(OUT)/glue_tab.o: $(OUT)/glue_tab.c $(OUT)/glue.S
 	$(CC) $(TARGET) -O2 -c $< -o $@
 
 $(KOBJ)/linux: $(OBJS) $(OUT)/glue.o $(OUT)/glue_tab.o $(KOBJ)/vmlinux \

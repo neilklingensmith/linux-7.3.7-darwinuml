@@ -48,6 +48,12 @@ Requirements and limits of UML processes:
   - Nothing can be mapped below 4 GiB in a macOS process, so
     mmap_min_addr is 4 GiB: non-PIE binaries (loaded at 0x400000) do not
     run.  PIE binaries, static-pie included, do.
+  - A stub keeps the host memory macOS will not let it shed: the dyld
+    shared region and, on macOS 26 and later, a guard of some hundreds of
+    GiB above it (to 0x7000000000 on macOS 27).  The stub measures where
+    that ends and the kernel raises mmap_min_addr to it, so mmap() hints
+    below it move up.  Root (CAP_SYS_RAWIO) may still MAP_FIXED there, and
+    the process dies when the host mapping fails.
   - No mapping is writable and executable at once.  A W+X page (a JIT's
     code buffer) is mapped one way or the other and switched on each fault
     that needs the other (um_wx_fault() in kernel/tlb.c): executable for an

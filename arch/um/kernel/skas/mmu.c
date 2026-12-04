@@ -5,6 +5,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/security.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 
@@ -68,6 +69,19 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
 
 	/* Ensure the new MM is clean and nothing unwanted is mapped */
 	unmap(new_id, 0, STUB_START);
+
+#ifdef CONFIG_UML_HOST_DARWIN
+	/*
+	 * Keep UML processes above the host memory that a stub cannot shed
+	 * (macOS's shared region and its guard): mapping there fails.
+	 */
+	if (os_stub_floor() > mmap_min_addr) {
+		dac_mmap_min_addr = mmap_min_addr =
+			ALIGN(os_stub_floor(), PAGE_SIZE);
+		pr_info("UML processes map nothing below 0x%lx (host memory)\n",
+			mmap_min_addr);
+	}
+#endif
 
 	return 0;
 

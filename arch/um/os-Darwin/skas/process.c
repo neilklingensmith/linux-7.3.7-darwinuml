@@ -810,6 +810,41 @@ static int stub_create(struct um_stub *s)
 	return 0;
 }
 
+/*
+ * The end of the host memory that stays in an emptied stub: what macOS does
+ * not let a task remove (the dyld shared region and, on macOS 26 and later,
+ * a guard of some hundreds of GiB above it) and the reclamation ring kept on
+ * purpose.  UML processes must map nothing below it (os_stub_floor()).
+ */
+static unsigned long stub_floor;
+
+unsigned long os_stub_floor(void)
+{
+	return stub_floor;
+}
+
+static void stub_measure_floor(struct um_stub *s)
+{
+	mach_vm_address_t addr = 0;
+
+	for (;;) {
+		mach_vm_size_t size;
+		natural_t depth = 0;
+		vm_region_submap_info_data_64_t info;
+		mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+		if (mach_vm_region_recurse(s->task, &addr, &size, &depth,
+					   (vm_region_recurse_info_t) &info,
+					   &cnt) != KERN_SUCCESS)
+			break;
+		if (addr >= MACH_VM_MAX_ADDRESS)
+			break;
+		if (addr + size > stub_floor)
+			stub_floor = addr + size;
+		addr += size;
+	}
+}
+
 /* Empty a new stub's address space and give it the stub pages */
 static uint32_t stub_page[UM_KERN_PAGE_SIZE / 4] __attribute__((aligned(16384)));
 
@@ -855,6 +890,8 @@ static int stub_setup(struct um_stub *s)
 		}
 		addr += size;
 	}
+	/* what is left could not be removed, or is the ring */
+	stub_measure_floor(s);
 
 	/* mach_vm_write copies whole, aligned pages */
 	memset(stub_page, 0, sizeof(stub_page));

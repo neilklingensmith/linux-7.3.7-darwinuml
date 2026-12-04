@@ -81,7 +81,7 @@ vmlinux_link()
 		wl=-Wl,
 		ld="${CC}"
 		ldflags="${CFLAGS_vmlinux}"
-		ldlibs="-lutil -lrt -lpthread"
+		ldlibs="${UM_LDLIBS}"
 	else
 		wl=
 		ld="${LD}"

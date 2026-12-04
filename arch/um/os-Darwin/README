@@ -1,0 +1,65 @@
+User Mode Linux on macOS (Apple silicon)
+=========================================
+
+UML here is two link units in one process:
+
+  vmlinux       the kernel: ARCH=um SUBARCH=arm64, built by a Linux
+                toolchain as an ELF arm64 shared object (no host calls of
+                its own, -ffixed-x18 for Darwin's reserved register).
+  linux         the macOS host program (Mach-O, Apple clang): this
+                directory's host layer, the UML drivers' host halves, and
+                vmlinux embedded in its __VMLINUX,__vmlinux section.
+
+At startup, host/loader.c maps vmlinux at UM_KERNEL_BASE (0x2000_0000_0000),
+applies its relocations, resolves its imports from the host and makes its
+code pages read+execute.  host/genglue.py generates the glue at build time:
+trampolines and absolute symbols for the host's uses of the kernel, and the
+table the loader resolves the kernel's imports from.
+
+Rules at the boundary (AAPCS64 vs Darwin arm64):
+  - Neither side calls the other's variadic or va_list functions.  The
+    kernel's os_info/os_warn/printf live in kshim.c and pass a string to
+    the host; the host's printk/panic shims (host/kglue.c) pass the kernel
+    "%s" and a string.  genglue.py refuses new host uses of such functions.
+  - Cross-boundary interfaces use int-sized or wider arguments (Darwin
+    expects callers to extend narrower ones).
+  - The host hands the kernel Linux errno values (host/linux_errno.h,
+    host/errno.c) and Linux signal numbers (signal.c).
+
+Host differences from os-Linux:
+  - IRQs: kqueue (irq.c), with a watcher thread that raises SIGIO.
+  - Timer: setitimer(ITIMER_REAL); idle via sigsuspend.
+  - Physical memory: an anonymous Mach memory object (mem.c), not a file:
+    macOS maps no unsigned file pages executable.  The kernel still sees
+    an fd; os_map_memory and the os_*_file calls recognise it.
+  - Page size 16K and 3-level page tables (47-bit address space).
+  - Signals: the itimer's SIGALRM and SIGIO are process-directed and may
+    land on any thread (libSystem starts some); signal.c passes them on
+    to the kernel thread, whose signal state UML keeps per thread.
+  - UML processes (skas, skas/): one stub host process per mm, driven
+    through Mach.  Syscalls ("svc" rewritten to "brk") and faults arrive
+    as exception messages; see the comment at the top of skas/process.c.
+
+Requirements and limits of UML processes:
+  - macOS 26.4 or later, and the program signed with the
+    com.apple.security.custom-x18-abi-toggle entitlement (the Makefile
+    signs it ad hoc with host/linux.entitlements): Linux code uses x18,
+    which Darwin otherwise zeroes.
+  - Nothing can be mapped below 4 GiB in a macOS process, so
+    mmap_min_addr is 4 GiB: non-PIE binaries (loaded at 0x400000) do not
+    run.  PIE binaries, static-pie included, do.
+  - No mapping is writable and executable at once: a W+X page is mapped
+    writable only, and executing it faults (JITs need to switch).
+  - Code pages are private copies with svc and tpidr_el0 accesses
+    rewritten; data words that happen to look like those instructions in
+    an executable mapping are rewritten too.
+
+Running with a disk image: build-darwin/scripts/mkrootfs.sh builds
+build-darwin/alpine.img (Alpine aarch64 minirootfs, busybox init with a
+shell on the console); then, in build-darwin,
+  ./linux mem=128M ubd0=alpine.img root=/dev/ubda
+
+Building: see build-darwin/scripts (kbuild-vm.sh builds vmlinux in a Linux
+VM, fetch.sh copies its products back, then
+  make -f arch/um/os-Darwin/host/Makefile KOBJ=build-darwin
+builds build-darwin/linux).

@@ -1,0 +1,5 @@
+# Build output, fetched kernel artifacts and disk images: only the scripts
+# (and this file) are source.
+/*
+!/.gitignore
+!/scripts/

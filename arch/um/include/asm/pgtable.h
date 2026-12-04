@@ -26,6 +26,8 @@
 
 #if CONFIG_PGTABLE_LEVELS == 4
 #include <asm/pgtable-4level.h>
+#elif CONFIG_PGTABLE_LEVELS == 3
+#include <asm/pgtable-3level.h>
 #elif CONFIG_PGTABLE_LEVELS == 2
 #include <asm/pgtable-2level.h>
 #else

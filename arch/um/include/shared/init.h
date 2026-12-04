@@ -41,6 +41,19 @@
 typedef int (*initcall_t)(void);
 typedef void (*exitcall_t)(void);
 
+#if defined(__UM_HOST__) && defined(__APPLE__)
+/*
+ * Host side of UML on macOS: a Mach-O object.  It has no ELF init sections,
+ * and its UML tables go into Mach-O sections the kernel walks through
+ * uml_host_table() (see UML_HOST_TAB_*).
+ */
+#define __used		__attribute__((__used__))
+#define __init
+#define __initdata
+#define __exitdata
+#define __exit_call	__used __attribute__((section("__DATA,__umlexit")))
+#define __exit
+#else
 #include <linux/compiler_types.h>
 
 /* These are for everybody (although not all archs will actually
@@ -55,6 +68,7 @@ typedef void (*exitcall_t)(void);
 #else
 #define __exit		__used __section(".exit.text")
 #endif
+#endif /* __APPLE__ */
 
 #endif
 
@@ -102,16 +116,37 @@ extern struct uml_param __uml_setup_start, __uml_setup_end;
  * Mark functions and data as being only used at initialization
  * or exit time.
  */
+#if defined(__UM_HOST__) && defined(__APPLE__)
+#define __uml_init_setup	__used __attribute__((section("__DATA,__umlsetup")))
+#define __uml_setup_help	__used __attribute__((section("__DATA,__umlhelp")))
+#define __uml_postsetup_call	__used __attribute__((section("__DATA,__umlpost")))
+#define __uml_exit_call		__used __attribute__((section("__DATA,__umlexit")))
+#else
 #define __uml_init_setup	__used __section(".uml.setup.init")
 #define __uml_setup_help	__used __section(".uml.help.init")
 #define __uml_postsetup_call	__used __section(".uml.postsetup.init")
 #define __uml_exit_call		__used __section(".uml.exitcall.exit")
+#endif
+
+/* Host tables a macOS host layer exports to the kernel (uml_host_table) */
+#define UML_HOST_TAB_SETUP	0
+#define UML_HOST_TAB_HELP	1
+#define UML_HOST_TAB_POSTSETUP	2
+#define UML_HOST_TAB_EXITCALL	3
+#define UML_HOST_TAB_INITCALL	4
+extern void uml_host_table(int which, void **start, void **end);
 
 #ifdef __UM_HOST__
 
+#ifdef __APPLE__
+#define __define_initcall(level,fn) \
+	static initcall_t __initcall_##fn __used \
+	__attribute__((__section__("__DATA,__umlinit"))) = fn
+#else
 #define __define_initcall(level,fn) \
 	static initcall_t __initcall_##fn __used \
 	__attribute__((__section__(".initcall" level ".init"))) = fn
+#endif
 
 /* Userspace initcalls shouldn't depend on anything in the kernel, so we'll
  * make them run first.

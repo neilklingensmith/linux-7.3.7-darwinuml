@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# UML host layer for macOS.  Everything listed in USER_OBJS is host code: it
+# is compiled against the macOS SDK into the Mach-O host program (see
+# arch/um/os-Darwin/host/Makefile), not into vmlinux.  kshim.o is the small
+# kernel-side part of the interface.
+
+KCOV_INSTRUMENT                := n
+
+obj-y = kshim.o elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o \
+	process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
+	umid.o util.o skas/
+
+USER_OBJS := elf_aux.o execvp.o file.o helper.o irq.o main.o mem.o \
+	process.o registers.o sigio.o signal.o start_up.o time.o tty.o \
+	umid.o util.o
+
+include $(srctree)/arch/um/scripts/Makefile.rules

@@ -73,7 +73,14 @@
   .altinstr_replacement : { *(.altinstr_replacement) }
   /* .exit.text is discard at runtime, not link time, to deal with references
      from .altinstructions and .eh_frame */
+#ifdef CONFIG_UML_HOST_DARWIN
+  /* code on pages of its own: a macOS host maps no page writable+executable */
+  . = ALIGN(PAGE_SIZE);
   .exit.text : { EXIT_TEXT }
+  . = ALIGN(PAGE_SIZE);
+#else
+  .exit.text : { EXIT_TEXT }
+#endif
   .exit.data : { *(.exit.data) }
 
   .preinit_array : {

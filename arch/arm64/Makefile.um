@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# UML on arm64 hosts (macOS).  The kernel is an ELF shared object: -fPIC so
+# that references to host-side (os-Darwin) functions and data go through
+# the GOT/PLT, which the Mach-O host program fills in when it loads vmlinux.
+#
+# -ffixed-x18: x18 is reserved by the Darwin ABI and may be clobbered by XNU.
+# -mgeneral-regs-only: the kernel's thread switch does not save FP/SIMD state.
+
+START := 0x0
+
+KBUILD_CFLAGS += -fPIC -ffixed-x18 -mgeneral-regs-only -fno-builtin -mno-outline-atomics \
+		 -fno-asynchronous-unwind-tables -fno-unwind-tables
+KBUILD_AFLAGS += -fPIC
+KBUILD_CPPFLAGS += -D__aarch64__
+CHECKFLAGS += -D__aarch64__
+
+ELF_ARCH := aarch64
+ELF_FORMAT := elf64-littleaarch64
+
+UM_DARWIN_LINK := -nostdlib -shared -Wl,-Bsymbolic-functions -Wl,-z,max-page-size=16384 \
+	  -Wl,-z,common-page-size=16384 -Wl,--no-undefined-version
+UM_LDLIBS :=

@@ -19,6 +19,11 @@ struct mm_id {
 	int sock;
 	int syscall_fd_num;
 	int syscall_fd_map[STUB_MAX_FDS];
+
+#ifdef CONFIG_UML_HOST_DARWIN
+	/* the host's state for the stub process (os-Darwin/skas) */
+	void *host;
+#endif
 };
 
 struct mutex *__get_turnstile(struct mm_id *mm_id);

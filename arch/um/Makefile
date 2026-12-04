@@ -31,7 +31,9 @@ ifneq ($(filter $(SUBARCH),x86 x86_64 i386),)
 endif
 
 ifdef CONFIG_64BIT
+ifndef CONFIG_UML_ARM64
 	KBUILD_CFLAGS += -mcmodel=large
+endif
 endif
 
 HOST_DIR := arch/$(HEADER_ARCH)
@@ -77,10 +79,18 @@ USER_CFLAGS = $(patsubst $(KERNEL_DEFINES),,$(patsubst -I%,,$(KBUILD_CFLAGS))) \
 #This will adjust *FLAGS accordingly to the platform.
 include $(srctree)/$(ARCH_DIR)/Makefile-os-Linux
 
+ifdef CONFIG_UML_ARM64
+# Only the arm64 user ABI headers: the kernel-internal arm64 headers describe
+# real hardware (system registers, alternatives, ...) that UML does not have.
+KBUILD_CPPFLAGS += -I$(srctree)/$(HOST_DIR)/include/uapi \
+		   -I$(objtree)/$(HOST_DIR)/include/generated/uapi \
+		   -I$(objtree)/$(HOST_DIR)/include/generated
+else
 KBUILD_CPPFLAGS += -I$(srctree)/$(HOST_DIR)/include \
 		   -I$(srctree)/$(HOST_DIR)/include/uapi \
 		   -I$(objtree)/$(HOST_DIR)/include/generated \
 		   -I$(objtree)/$(HOST_DIR)/include/generated/uapi
+endif
 
 # -Derrno=kernel_errno - This turns all kernel references to errno into
 # kernel_errno to separate them from the libc errno.  This allows -fno-common
@@ -141,6 +151,14 @@ endif
 LD_FLAGS_CMDLINE = $(foreach opt,$(KBUILD_LDFLAGS) $(LDFLAGS_EXECSTACK),-Wl,$(opt))
 
 # Used by link-vmlinux.sh which has special support for um link
+ifdef CONFIG_UML_HOST_DARWIN
+# No libc in vmlinux: the host program provides everything outside the kernel.
+LINK_WRAPS :=
+LINK-y := $(UM_DARWIN_LINK)
+export UM_LDLIBS
+else
+export UM_LDLIBS := -lutil -lrt -lpthread
+endif
 export CFLAGS_vmlinux := $(LINK-y) $(LINK_WRAPS) $(LD_FLAGS_CMDLINE) $(CC_FLAGS_LTO)
 
 # When cleaning we don't include .config, so we don't include

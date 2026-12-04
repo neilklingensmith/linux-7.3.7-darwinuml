@@ -11,7 +11,8 @@
 
 /* PGDIR_SHIFT determines what a fourth-level page table entry can map */
 
-#define PGDIR_SHIFT	39
+#define PTRS_SHIFT	(PAGE_SHIFT - 3)	/* 512 entries with 4K pages, 2048 with 16K */
+#define PGDIR_SHIFT	(PUD_SHIFT + PTRS_SHIFT)
 #define PGDIR_SIZE	(1UL << PGDIR_SHIFT)
 #define PGDIR_MASK	(~(PGDIR_SIZE-1))
 
@@ -19,7 +20,7 @@
  * map
  */
 
-#define PUD_SHIFT	30
+#define PUD_SHIFT	(PMD_SHIFT + PTRS_SHIFT)
 #define PUD_SIZE	(1UL << PUD_SHIFT)
 #define PUD_MASK	(~(PUD_SIZE-1))
 
@@ -27,7 +28,7 @@
  * map
  */
 
-#define PMD_SHIFT	21
+#define PMD_SHIFT	(PAGE_SHIFT + PTRS_SHIFT)
 #define PMD_SIZE	(1UL << PMD_SHIFT)
 #define PMD_MASK	(~(PMD_SIZE-1))
 
@@ -35,10 +36,10 @@
  * entries per page directory level
  */
 
-#define PTRS_PER_PTE 512
-#define PTRS_PER_PMD 512
-#define PTRS_PER_PUD 512
-#define PTRS_PER_PGD 512
+#define PTRS_PER_PTE (1UL << PTRS_SHIFT)
+#define PTRS_PER_PMD (1UL << PTRS_SHIFT)
+#define PTRS_PER_PUD (1UL << PTRS_SHIFT)
+#define PTRS_PER_PGD (1UL << PTRS_SHIFT)
 
 #define USER_PTRS_PER_PGD ((TASK_SIZE + (PGDIR_SIZE - 1)) / PGDIR_SIZE)
 

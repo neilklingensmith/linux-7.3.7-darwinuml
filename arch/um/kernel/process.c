@@ -35,6 +35,7 @@
 #include <os.h>
 #include <skas.h>
 #include <registers.h>
+#include <init.h>
 #include <linux/time-internal.h>
 #include <linux/elfcore.h>
 
@@ -239,6 +240,15 @@ void do_uml_exitcalls(void)
 {
 	exitcall_t *call;
 
+#ifdef CONFIG_UML_HOST_DARWIN
+	{
+		void *s, *e;
+
+		uml_host_table(UML_HOST_TAB_EXITCALL, &s, &e);
+		for (call = (exitcall_t *)e; --call >= (exitcall_t *)s; )
+			(*call)();
+	}
+#endif
 	call = &__uml_exitcall_end;
 	while (--call >= &__uml_exitcall_begin)
 		(*call)();

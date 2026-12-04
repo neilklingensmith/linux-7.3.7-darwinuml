@@ -4,7 +4,21 @@
 
 #include <asm/processor.h>
 
-#if defined(__KERNEL__) && !defined(__ASSEMBLER__)
+#if defined(__KERNEL__) && !defined(__ASSEMBLER__) && defined(CONFIG_UML_ARM64)
+
+/* No host CPU feature words are tracked for arm64 hosts */
+#define cpu_has(c, bit)			0
+#define boot_cpu_has(bit)		0
+#define this_cpu_has(bit)		0
+#define cpu_feature_enabled(bit)	0
+#define static_cpu_has(bit)		0
+#define cpu_has_bug(c, bit)		0
+#define boot_cpu_has_bug(bit)		0
+#define static_cpu_has_bug(bit)		0
+#define set_cpu_cap(c, bit)		do { } while (0)
+#define setup_force_cpu_cap(bit)	do { } while (0)
+
+#elif defined(__KERNEL__) && !defined(__ASSEMBLER__)
 
 #include <asm/asm.h>
 #include <linux/bitops.h>

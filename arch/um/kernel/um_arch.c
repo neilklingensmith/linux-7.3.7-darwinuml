@@ -83,12 +83,14 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 	seq_printf(m, "model name\t: UML\n");
 	seq_printf(m, "mode\t\t: skas\n");
 	seq_printf(m, "host\t\t: %s\n", host_info);
+#ifdef CONFIG_UML_X86
 	seq_printf(m, "fpu\t\t: %s\n", str_yes_no(cpu_has(&boot_cpu_data, X86_FEATURE_FPU)));
 	seq_printf(m, "flags\t\t:");
 	for (i = 0; i < 32*NCAPINTS; i++)
 		if (cpu_has(&boot_cpu_data, i) && (x86_cap_flags[i] != NULL))
 			seq_printf(m, " %s", x86_cap_flags[i]);
 	seq_printf(m, "\n");
+#endif
 	seq_printf(m, "cache_alignment\t: %d\n", boot_cpu_data.cache_alignment);
 	seq_printf(m, "bogomips\t: %lu.%02lu\n",
 		   loops_per_jiffy/(500000/HZ),
@@ -192,6 +194,15 @@ static int __init Usage(char *line, int *add)
 		printf("%s", *p);
 		p++;
 	}
+#ifdef CONFIG_UML_HOST_DARWIN
+	{
+		void *s, *e;
+
+		uml_host_table(UML_HOST_TAB_HELP, &s, &e);
+		for (p = s; p < (const char **)e; p++)
+			printf("%s", *p);
+	}
+#endif
 	exit(0);
 	return 0;
 }
@@ -214,6 +225,20 @@ static void __init uml_checksetup(char *line, int *add)
 			return;
 		p++;
 	}
+#ifdef CONFIG_UML_HOST_DARWIN
+	{
+		void *s, *e;
+
+		uml_host_table(UML_HOST_TAB_SETUP, &s, &e);
+		for (p = s; p < (struct uml_param *)e; p++) {
+			size_t n = strlen(p->str);
+
+			if (!strncmp(line, p->str, n) &&
+			    p->setup_func(line + n, add))
+				return;
+		}
+	}
+#endif
 }
 
 static void __init uml_postsetup(void)
@@ -225,6 +250,15 @@ static void __init uml_postsetup(void)
 		(*p)();
 		p++;
 	}
+#ifdef CONFIG_UML_HOST_DARWIN
+	{
+		void *s, *e;
+
+		uml_host_table(UML_HOST_TAB_POSTSETUP, &s, &e);
+		for (p = s; p < (initcall_t *)e; p++)
+			(*p)();
+	}
+#endif
 	return;
 }
 
@@ -266,11 +300,14 @@ unsigned long brk_start;
 
 static void __init parse_host_cpu_flags(char *line)
 {
+#ifdef CONFIG_UML_X86
 	int i;
+
 	for (i = 0; i < 32*NCAPINTS; i++) {
 		if ((x86_cap_flags[i] != NULL) && strstr(line, x86_cap_flags[i]))
 			set_cpu_cap(&boot_cpu_data, i);
 	}
+#endif
 }
 
 static void __init parse_cache_line(char *line)
@@ -326,7 +363,16 @@ int __init linux_main(int argc, char **argv, char **envp)
 	if (have_console == 0)
 		add_arg(DEFAULT_COMMAND_LINE_CONSOLE);
 
+#ifdef CONFIG_UML_HOST_DARWIN
+	/*
+	 * UML processes are separate Mach tasks with the whole macOS/arm64
+	 * user address space; the stub pages go at its top, which is
+	 * MACH_VM_MAX_ADDRESS (128 TiB - 32 MiB), not 2^47.
+	 */
+	host_task_size = 0x7ffffe000000UL;
+#else
 	host_task_size = get_top_address(envp);
+#endif
 	/* reserve a few pages for the stubs */
 	stub_start = host_task_size - STUB_SIZE;
 	host_task_size = stub_start;
@@ -381,9 +427,14 @@ int __init linux_main(int argc, char **argv, char **envp)
 	start_vm = VMALLOC_START;
 
 	virtmem_size = physmem_size;
+#ifdef CONFIG_UML_HOST_DARWIN
+	/* the host stack is below the kernel here; vmalloc may use the rest */
+	avail = TASK_SIZE - start_vm;
+#else
 	stack = (unsigned long) argv;
 	stack &= ~(1024 * 1024 - 1);
 	avail = stack - start_vm;
+#endif
 	if (physmem_size > avail)
 		virtmem_size = avail;
 	end_vm = start_vm + virtmem_size;

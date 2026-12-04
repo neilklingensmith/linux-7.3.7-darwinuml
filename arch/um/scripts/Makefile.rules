@@ -6,6 +6,20 @@
 USER_SINGLE_OBJS := \
 	$(foreach f,$(patsubst %.o,%,$(obj-y)),$($(f)-objs))
 USER_OBJS += $(filter %_user.o,$(obj-y) $(USER_SINGLE_OBJS))
+
+ifdef CONFIG_UML_HOST_DARWIN
+# Host-side ("user") objects are not part of vmlinux on Darwin: they are
+# compiled against the macOS SDK into the Mach-O host program.  Record their
+# sources in host-objs.list for that build, and drop them from this one.
+UML_HOST_OBJS := $(sort $(filter $(USER_OBJS),$(obj-y) $(USER_SINGLE_OBJS)))
+$(foreach f,$(patsubst %.o,%,$(obj-y)),$(eval $(f)-objs := $(filter-out $(UML_HOST_OBJS),$($(f)-objs))))
+obj-y := $(filter-out $(UML_HOST_OBJS),$(obj-y))
+always-y += host-objs.list
+$(obj)/host-objs.list: FORCE
+	$(Q)echo $(addprefix $(src)/,$(UML_HOST_OBJS:.o=.c)) $(UML_HOST_EXTRA) > $@
+USER_OBJS :=
+endif
+
 USER_OBJS := $(foreach file,$(USER_OBJS),$(obj)/$(file))
 
 $(USER_OBJS:.o=.%): \

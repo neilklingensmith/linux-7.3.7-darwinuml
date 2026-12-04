@@ -64,7 +64,12 @@ extern unsigned long stacksizelim;
 /* This decides where the kernel will search for a free chunk of vm
  * space during mmap's.
  */
+#ifdef CONFIG_UML_HOST_DARWIN
+/* a macOS process can map nothing below 4 GiB (its __PAGEZERO) */
+#define TASK_UNMAPPED_BASE	((TASK_SIZE / 3) & ~0xffffffUL)
+#else
 #define TASK_UNMAPPED_BASE	(0x40000000)
+#endif
 
 extern void start_thread(struct pt_regs *regs, unsigned long entry, 
 			 unsigned long stack);

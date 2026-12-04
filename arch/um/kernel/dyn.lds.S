@@ -6,11 +6,13 @@ OUTPUT_ARCH(ELF_ARCH)
 ENTRY(_start)
 jiffies = jiffies_64;
 
+#ifndef CONFIG_UML_HOST_DARWIN
 VERSION {
   {
     local: *;
   };
 }
+#endif
 
 SECTIONS
 {

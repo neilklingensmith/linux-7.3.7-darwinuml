@@ -1,0 +1,1141 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * UML processes on macOS, and the kernel's own thread switching.
+ *
+ * Each UML address space (mm) runs in a stub host process: this program
+ * started again in stub mode (um_stub_main), emptied, and from then on
+ * driven entirely through Mach: the kernel holds the stub's task and
+ * thread ports, changes its address space with mach_vm_* calls
+ * (skas/mem.c), and receives its system calls and faults as exception
+ * messages on a port of its own.
+ *
+ *   - System calls: every "svc" in the process's code is rewritten into
+ *     "brk #UM_BRK_SYSCALL" (skas/mem.c), which raises EXC_BREAKPOINT.
+ *     The exception message carries the registers; the reply carries the
+ *     registers to resume with.  Between the two the stub waits, parked.
+ *   - Faults arrive as EXC_BAD_ACCESS, with the address and the access
+ *     type (the ESR) in the thread's exception state.
+ *   - Preemption: the timer interrupt sends the waiting kernel a message
+ *     on the same port (um_stub_alarm); the kernel suspends the stub,
+ *     takes its registers and parks it on a brk in the stub code page.
+ *     thread_suspend() does not wait for the thread to stop, and a
+ *     runnable thread may not yet have taken our last reply, so the
+ *     kernel waits for it to stop before reading its registers.
+ *   - TLS: the process's tpidr_el0 becomes tpidrro_el0, which only XNU
+ *     can set (thread_set_tsd_base); the stub runs a short trampoline for
+ *     it whenever the value changes.  The trampoline page is made
+ *     executable only while it runs, as it holds a real (Darwin) svc.
+ *
+ *   - x18: Linux code uses it as an ordinary register, but Darwin
+ *     reserves it and zeroes it on every return to user mode.  The stub
+ *     thread switches to the "custom x18 ABI" (macOS 26.4), under which
+ *     XNU keeps it like any other register.  That needs the
+ *     com.apple.security.custom-x18-abi-toggle entitlement, which is
+ *     granted at exec time: hence stubs are spawned, not forked.
+ *
+ *   - Emptying a stub keeps one host region: libmalloc's deferred-
+ *     reclamation ring, which the kernel reads whenever it likes and
+ *     kills the process (a guard exception) if it cannot.  The stub
+ *     flushes the ring first, so it names no memory that goes away.
+ *
+ * A stub only ever waits in an exception (never just suspended).  If the
+ * kernel process dies, the exception has no handler and becomes a
+ * synchronous signal, which the stub leaves at its default (fatal)
+ * action: stubs die with the kernel.
+ *
+ * Thread switching (setjmp/longjmp between kernel stacks) is the same as
+ * on Linux.
+ */
+#include <stdlib.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <limits.h>
+#include <spawn.h>
+#include <libproc.h>
+#include <mach-o/dyld.h>
+#include <os/arch/arm64.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/notify.h>
+#include <as-layout.h>
+#include <init.h>
+#include <kern_util.h>
+#include <mem.h>
+#include <os.h>
+#include <registers.h>
+#include <skas.h>
+#include <mm_id.h>
+#include <longjmp.h>
+#include <sysdep/ptrace.h>
+#include <sysdep/ptrace_user.h>
+#include <sysdep/stub.h>
+#include "../internal.h"
+#include "darwin_skas.h"
+
+int using_seccomp;
+static int unscheduled_userspace_iterations;
+
+int is_skas_winch(int pid, int fd, void *data)
+{
+	return pid == getpgrp();
+}
+
+/* Linux signal numbers and si_codes the kernel is handed */
+#define L_SIGILL	4
+#define L_SIGTRAP	5
+#define L_SIGBUS	7
+#define L_SIGFPE	8
+#define L_ILL_ILLOPC	1
+#define L_TRAP_BRKPT	1
+#define L_BUS_ADRALN	1
+#define L_FPE_FLTINV	7
+
+/* The stub pages: code at STUB_CODE, the TLS trampoline at STUB_DATA */
+#define STUB_PARK		(STUB_CODE + 0x10)
+#define STUB_TLS_TRAMP		STUB_DATA
+#define STUB_TLS_TRAMP_END	(STUB_TLS_TRAMP + 3 * 4)
+
+static const uint32_t stub_code[] = {
+	/* STUB_SIGRETURN: mov x8, #__NR_rt_sigreturn; "svc" */
+	[0] = 0xd2800008u | (139 << 5), UM_BRK(UM_BRK_SYSCALL),
+	/* STUB_PARK */
+	[4] = UM_BRK(UM_BRK_PARK),
+};
+
+static const uint32_t stub_tls_tramp[] = {
+	0xd2800043u,			/* mov x3, #2 */
+	0xd2b00010u,			/* mov x16, #0x80000000 */
+	0xd4001001u,			/* svc #0x80: thread_set_tsd_base(x0) */
+	UM_BRK(UM_BRK_TLS_DONE),
+};
+
+#define UM_EXC_MASK (EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | \
+		     EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT)
+
+#define UM_WAKE_ID 0x554d4c57	/* "UMLW": um_stub_alarm's message */
+
+#pragma pack(push, 4)
+struct exc_request {	/* mach_exception_raise_state_identity */
+	mach_msg_header_t head;
+	mach_msg_body_t body;
+	mach_msg_port_descriptor_t thread;
+	mach_msg_port_descriptor_t task;
+	NDR_record_t ndr;
+	exception_type_t exception;
+	mach_msg_type_number_t code_count;
+	int64_t code[2];
+	int flavor;
+	mach_msg_type_number_t state_count;
+	natural_t state[1296];
+	mach_msg_trailer_t trailer;
+};
+
+struct exc_reply {
+	mach_msg_header_t head;
+	NDR_record_t ndr;
+	kern_return_t ret;
+	int flavor;
+	mach_msg_type_number_t state_count;
+	natural_t state[ARM_THREAD_STATE64_COUNT];
+};
+#pragma pack(pop)
+
+#define EXC_REQUEST_ID 2407	/* mach_exc subsystem: raise_state_identity */
+
+static union {
+	mach_msg_header_t head;
+	struct exc_request exc;
+	mach_dead_name_notification_t dead;
+	char buf[sizeof(struct exc_request) + 64];
+} rcv;
+
+/* what the last exception said */
+static struct {
+	exception_type_t type;
+	int64_t code[2];
+	arm_thread_state64_t state;
+} last;
+
+static struct um_stub *stubs;
+static struct um_stub *volatile waiting_stub;
+
+enum { RECV_TIMEOUT, RECV_EXC, RECV_WAKE, RECV_DEAD };
+
+/* Wait for the next message on the stub's port (timeout_ms < 0: forever) */
+static int stub_recv(struct um_stub *s, int timeout_ms)
+{
+	kern_return_t kr;
+
+	for (;;) {
+		kr = mach_msg(&rcv.head,
+			      MACH_RCV_MSG | (timeout_ms >= 0 ? MACH_RCV_TIMEOUT : 0),
+			      0, sizeof(rcv), s->port,
+			      timeout_ms >= 0 ? timeout_ms : MACH_MSG_TIMEOUT_NONE,
+			      MACH_PORT_NULL);
+		if (kr == MACH_RCV_TIMED_OUT)
+			return RECV_TIMEOUT;
+		if (kr == MACH_RCV_INTERRUPTED)
+			continue;
+		if (kr != KERN_SUCCESS) {
+			printk(UM_KERN_ERR "stub %d: mach_msg receive: %s\n",
+			       s->pid, mach_error_string(kr));
+			return RECV_DEAD;
+		}
+
+		switch (rcv.head.msgh_id) {
+		case EXC_REQUEST_ID:
+			if (s->task == MACH_PORT_NULL) {
+				s->task = rcv.exc.task.name;
+				s->thread = rcv.exc.thread.name;
+			} else {
+				mach_port_deallocate(mach_task_self(),
+						     rcv.exc.task.name);
+				mach_port_deallocate(mach_task_self(),
+						     rcv.exc.thread.name);
+			}
+			s->reply = rcv.head.msgh_remote_port;
+			last.type = rcv.exc.exception;
+			last.code[0] = rcv.exc.code[0];
+			last.code[1] = rcv.exc.code[1];
+			memcpy(&last.state, rcv.exc.state, sizeof(last.state));
+			return RECV_EXC;
+		case UM_WAKE_ID:
+			return RECV_WAKE;
+		case MACH_NOTIFY_DEAD_NAME:
+			mach_port_deallocate(mach_task_self(),
+					     rcv.dead.not_port);
+			return RECV_DEAD;
+		default:
+			mach_msg_destroy(&rcv.head);
+			break;
+		}
+	}
+}
+
+/* Wait for an exception, ignoring wake-ups */
+static int stub_recv_exc(struct um_stub *s, int timeout_ms)
+{
+	int ret;
+
+	do {
+		ret = stub_recv(s, timeout_ms);
+	} while (ret == RECV_WAKE);
+	return ret;
+}
+
+/* Resume a parked stub with the given registers */
+static int stub_reply(struct um_stub *s, arm_thread_state64_t *st)
+{
+	struct exc_reply m;
+	kern_return_t kr;
+
+	memset(&m.head, 0, sizeof(m.head));
+	m.head.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0);
+	m.head.msgh_remote_port = s->reply;
+	m.head.msgh_id = EXC_REQUEST_ID + 100;
+	m.head.msgh_size = sizeof(m);
+	m.ndr = NDR_record;
+	m.ret = KERN_SUCCESS;
+	m.flavor = ARM_THREAD_STATE64;
+	m.state_count = ARM_THREAD_STATE64_COUNT;
+	memcpy(m.state, st, sizeof(*st));
+	s->reply = MACH_PORT_NULL;
+	kr = mach_msg(&m.head, MACH_SEND_MSG, sizeof(m), 0, MACH_PORT_NULL,
+		      MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+	if (kr != KERN_SUCCESS) {
+		printk(UM_KERN_ERR "stub %d: exception reply: %s\n", s->pid,
+		       mach_error_string(kr));
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static void regs_to_state(struct uml_pt_regs *regs, arm_thread_state64_t *st)
+{
+	int i;
+
+	for (i = 0; i < 29; i++)
+		st->__x[i] = regs->gp[HOST_X0 + i];
+	st->__fp = regs->gp[HOST_FP];
+	st->__lr = regs->gp[HOST_LR];
+	st->__sp = regs->gp[HOST_SP];
+	st->__pc = regs->gp[HOST_PC];
+	st->__cpsr = regs->gp[HOST_PSTATE] & 0xf0000000;	/* NZCV */
+	st->__pad = 0;
+}
+
+static void state_to_regs(arm_thread_state64_t *st, struct uml_pt_regs *regs)
+{
+	int i;
+
+	for (i = 0; i < 29; i++)
+		regs->gp[HOST_X0 + i] = st->__x[i];
+	regs->gp[HOST_FP] = st->__fp;
+	regs->gp[HOST_LR] = st->__lr;
+	regs->gp[HOST_SP] = st->__sp;
+	regs->gp[HOST_PC] = st->__pc;
+	regs->gp[HOST_PSTATE] = st->__cpsr & 0xf0000000;
+}
+
+/* regs->fp: v0..v31, fpsr, fpcr */
+/*
+ * thread_get_state() and thread_set_state() wait for the thread to stop,
+ * and a signal to us (the timer's, SIGIO) breaks off the wait with
+ * KERN_ABORTED: try again.
+ */
+static kern_return_t th_get_state(thread_act_t th, thread_state_flavor_t flavor,
+				  thread_state_t state,
+				  mach_msg_type_number_t *cnt)
+{
+	mach_msg_type_number_t n = *cnt;
+	kern_return_t kr;
+
+	do {
+		*cnt = n;
+		kr = thread_get_state(th, flavor, state, cnt);
+	} while (kr == KERN_ABORTED);
+	return kr;
+}
+
+static kern_return_t th_set_state(thread_act_t th, thread_state_flavor_t flavor,
+				  thread_state_t state,
+				  mach_msg_type_number_t cnt)
+{
+	kern_return_t kr;
+
+	do {
+		kr = thread_set_state(th, flavor, state, cnt);
+	} while (kr == KERN_ABORTED);
+	return kr;
+}
+
+static int put_fp(struct um_stub *s, struct uml_pt_regs *regs)
+{
+	arm_neon_state64_t n;
+
+	memcpy(&n.__v, regs->fp, sizeof(n.__v));
+	n.__fpsr = regs->fp[64];
+	n.__fpcr = regs->fp[65];
+	return th_set_state(s->thread, ARM_NEON_STATE64,
+				(thread_state_t) &n, ARM_NEON_STATE64_COUNT);
+}
+
+static int get_fp(struct um_stub *s, struct uml_pt_regs *regs)
+{
+	arm_neon_state64_t n;
+	mach_msg_type_number_t cnt = ARM_NEON_STATE64_COUNT;
+	kern_return_t kr;
+
+	kr = th_get_state(s->thread, ARM_NEON_STATE64, (thread_state_t) &n,
+			      &cnt);
+	if (kr != KERN_SUCCESS)
+		return kr;
+	memcpy(regs->fp, &n.__v, sizeof(n.__v));
+	regs->fp[64] = n.__fpsr;
+	regs->fp[65] = n.__fpcr;
+	return 0;
+}
+
+/* Give the parked stub a new tpidrro_el0 */
+static int stub_set_tls(struct um_stub *s, unsigned long tls)
+{
+	arm_thread_state64_t st;
+	kern_return_t kr;
+
+	kr = mach_vm_protect(s->task, STUB_TLS_TRAMP, UM_KERN_PAGE_SIZE, FALSE,
+			     VM_PROT_READ | VM_PROT_EXECUTE);
+	if (kr != KERN_SUCCESS)
+		return -EINVAL;
+
+	memset(&st, 0, sizeof(st));
+	st.__pc = STUB_TLS_TRAMP;
+	st.__x[0] = tls;
+	if (stub_reply(s, &st) || stub_recv_exc(s, -1) != RECV_EXC)
+		return -EINVAL;
+	if (last.type != EXC_BREAKPOINT || last.state.__pc != STUB_TLS_TRAMP_END) {
+		printk(UM_KERN_ERR "stub %d: TLS trampoline: exception %d "
+		       "(0x%llx) at 0x%llx\n", s->pid, last.type,
+		       (unsigned long long) last.code[0], last.state.__pc);
+		return -EINVAL;
+	}
+
+	mach_vm_protect(s->task, STUB_TLS_TRAMP, UM_KERN_PAGE_SIZE, FALSE,
+			VM_PROT_NONE);
+	s->tls = tls;
+	return 0;
+}
+
+/*
+ * Kernel side: preempt the process running in a stub.  Called from the
+ * timer interrupt, i.e. in signal context while the kernel waits in
+ * stub_run(); only a non-blocking message send is done here.
+ */
+void um_stub_alarm(int pid)
+{
+	struct um_stub *s = waiting_stub;
+	mach_msg_header_t m;
+
+	if (!s || s->pid != pid)
+		return;
+
+	memset(&m, 0, sizeof(m));
+	m.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	m.msgh_remote_port = s->port;
+	m.msgh_id = UM_WAKE_ID;
+	m.msgh_size = sizeof(m);
+	mach_msg(&m, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(m), 0,
+		 MACH_PORT_NULL, 0, MACH_PORT_NULL);
+}
+
+enum { EV_DEAD, EV_SYSCALL, EV_FAULT, EV_SIGNAL, EV_PREEMPT, EV_SET_TLS };
+
+struct stub_event {
+	int sig, si_code;
+	struct faultinfo fi;
+};
+
+/* The stub was stopped by a wake-up: take its registers and park it */
+static int stub_preempt(struct um_stub *s, struct uml_pt_regs *regs)
+{
+	arm_thread_state64_t st;
+	mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+	kern_return_t kr;
+	int ret, tries;
+
+	kr = thread_suspend(s->thread);
+	if (kr != KERN_SUCCESS) {
+		printk(UM_KERN_ERR "stub %d: thread_suspend: %s\n", s->pid,
+		       mach_error_string(kr));
+		return RECV_DEAD;
+	}
+
+	/*
+	 * thread_suspend() returns once the thread is off the CPU, not once it
+	 * has stopped: one still runnable may yet have to take our last reply
+	 * (whose state thread_get_state() would not show) or finish raising
+	 * an exception.  Wait until it is no longer runnable, or has trapped.
+	 */
+	for (tries = 0; ; tries++) {
+		thread_basic_info_data_t info;
+		mach_msg_type_number_t icnt = THREAD_BASIC_INFO_COUNT;
+
+		do {
+			ret = stub_recv(s, 0);
+		} while (ret == RECV_WAKE);
+		if (ret != RECV_TIMEOUT) {
+			thread_resume(s->thread);
+			return ret;
+		}
+		kr = thread_info(s->thread, THREAD_BASIC_INFO,
+				 (thread_info_t) &info, &icnt);
+		if (kr != KERN_SUCCESS) {
+			thread_resume(s->thread);
+			return RECV_DEAD;
+		}
+		/* suspended threads show as waiting */
+		if (info.run_state != TH_STATE_RUNNING)
+			break;
+		if (tries == 10000) {
+			printk(UM_KERN_ERR "stub %d: does not stop (run state "
+			       "%d)\n", s->pid, info.run_state);
+			thread_resume(s->thread);
+			return RECV_DEAD;
+		}
+		swtch_pri(0);
+	}
+
+	kr = th_get_state(s->thread, ARM_THREAD_STATE64,
+			      (thread_state_t) &st, &cnt);
+	if (kr == KERN_SUCCESS)
+		kr = get_fp(s, regs);
+	if (kr != KERN_SUCCESS) {
+		printk(UM_KERN_ERR "stub %d: preempt get state: %s (%d)\n",
+		       s->pid, mach_error_string(kr), kr);
+		thread_resume(s->thread);
+		return RECV_DEAD;
+	}
+	state_to_regs(&st, regs);
+
+	st.__pc = STUB_PARK;
+	kr = th_set_state(s->thread, ARM_THREAD_STATE64,
+			      (thread_state_t) &st, ARM_THREAD_STATE64_COUNT);
+	thread_resume(s->thread);
+	if (kr != KERN_SUCCESS) {
+		printk(UM_KERN_ERR "stub %d: preempt set state: %s (%d)\n",
+		       s->pid, mach_error_string(kr), kr);
+		return RECV_DEAD;
+	}
+	if (stub_recv_exc(s, -1) != RECV_EXC)
+		return RECV_DEAD;
+	/*
+	 * A trap it took as it was being suspended (still on its way to us
+	 * when we looked above) comes first, with the state from before the
+	 * park: handle it as usual.  The reply to it sets the whole state.
+	 */
+	if (last.state.__pc != STUB_PARK)
+		return RECV_EXC;
+	return RECV_WAKE;
+}
+
+/* Fill in the event for an exception the stub raised */
+static int stub_exception(struct um_stub *s, struct uml_pt_regs *regs,
+			  struct stub_event *ev)
+{
+	arm_exception_state64_t es;
+	mach_msg_type_number_t cnt = ARM_EXCEPTION_STATE64_COUNT;
+	unsigned int ec, imm;
+
+	if (th_get_state(s->thread, ARM_EXCEPTION_STATE64,
+			     (thread_state_t) &es, &cnt) != KERN_SUCCESS)
+		return EV_DEAD;
+	ec = es.__esr >> 26;
+
+	switch (last.type) {
+	case EXC_BREAKPOINT:
+		if (ec != 0x3c)		/* not a brk: single step, watchpoint */
+			break;
+		imm = es.__esr & 0xffff;
+		if (imm == UM_BRK_SYSCALL) {
+			regs->gp[HOST_SYSCALLNO] = regs->gp[HOST_X0 + 8];
+			regs->gp[HOST_ORIG_X0] = regs->gp[HOST_X0];
+			regs->gp[HOST_PC] += 4;
+			return EV_SYSCALL;
+		}
+		if ((imm & ~31u) == UM_BRK_SET_TLS) {
+			unsigned int rt = imm & 31;
+
+			/* rt 31 is xzr */
+			regs->gp[HOST_TLS] = rt == 31 ? 0 : regs->gp[HOST_X0 + rt];
+			regs->gp[HOST_PC] += 4;
+			return EV_SET_TLS;
+		}
+		break;
+	case EXC_BAD_ACCESS:
+		if (last.code[0] == EXC_ARM_DA_ALIGN ||
+		    last.code[0] == EXC_ARM_SP_ALIGN) {
+			ev->sig = L_SIGBUS;
+			ev->si_code = L_BUS_ADRALN;
+			ev->fi.addr = es.__far;
+			return EV_SIGNAL;
+		}
+		ev->fi.addr = es.__far;
+		ev->fi.trap_no = 14;
+		ev->fi.error_code = 0;
+		if (ec == 0x20)				/* instruction abort */
+			ev->fi.error_code |= 4;
+		else if ((es.__esr & (1 << 6)) && !(es.__esr & (1 << 8)))
+			ev->fi.error_code |= 2;		/* WnR, not cache op */
+		return EV_FAULT;
+	case EXC_BAD_INSTRUCTION:
+		ev->sig = L_SIGILL;
+		ev->si_code = L_ILL_ILLOPC;
+		ev->fi.addr = regs->gp[HOST_PC];
+		return EV_SIGNAL;
+	case EXC_ARITHMETIC:
+		ev->sig = L_SIGFPE;
+		ev->si_code = L_FPE_FLTINV;
+		ev->fi.addr = regs->gp[HOST_PC];
+		return EV_SIGNAL;
+	}
+
+	ev->sig = L_SIGTRAP;
+	ev->si_code = L_TRAP_BRKPT;
+	ev->fi.addr = regs->gp[HOST_PC];
+	return EV_SIGNAL;
+}
+
+/* XNU's exit reason (PROC_PIDEXITREASONBASICINFO, proc_info_private.h) */
+#define UM_PROC_PIDEXITREASONBASICINFO 25
+struct um_exitreason {
+	uint32_t ns;
+	uint64_t code;
+	uint64_t flags;
+	uint32_t bufsz;
+} __attribute__((packed));
+
+static int stub_dead(struct um_stub *s, const char *what, int ret)
+{
+	struct um_exitreason er = { 0 };
+	int status = 0;
+	pid_t p;
+
+	/* a zombie still has it: macOS kills with a reason (guard, ...) */
+	proc_pidinfo(s->pid, UM_PROC_PIDEXITREASONBASICINFO, 0, &er, sizeof(er));
+	p = waitpid(s->pid, &status, WNOHANG);
+	printk(UM_KERN_ERR "stub %d: lost while %s (%d); wait %d status 0x%x; "
+	       "exit reason %u/0x%llx; last pc 0x%llx\n", s->pid, what, ret, p,
+	       status, er.ns, (unsigned long long) er.code, last.state.__pc);
+	return EV_DEAD;
+}
+
+/*
+ * Run the process in its stub until it makes a system call, faults or is
+ * preempted.  On entry and on return the stub is parked.
+ */
+static int stub_run(struct um_stub *s, struct uml_pt_regs *regs,
+		    struct stub_event *ev)
+{
+	arm_thread_state64_t st;
+	int ret;
+
+again:
+	/* wake-ups from before this run are stale */
+	while ((ret = stub_recv(s, 0)) == RECV_WAKE)
+		;
+	if (ret != RECV_TIMEOUT)
+		return stub_dead(s, "message while parked", ret);
+
+	if (regs->gp[HOST_TLS] != s->tls &&
+	    stub_set_tls(s, regs->gp[HOST_TLS]))
+		return stub_dead(s, "setting TLS", 0);
+	{
+		kern_return_t fkr = put_fp(s, regs);
+
+		if (fkr != KERN_SUCCESS) {
+			printk(UM_KERN_ERR "stub %d: put_fp: %s (%d)\n", s->pid,
+			       mach_error_string(fkr), fkr);
+			return stub_dead(s, "setting FP state", 0);
+		}
+	}
+
+	regs_to_state(regs, &st);
+	waiting_stub = s;
+	if (stub_reply(s, &st)) {
+		waiting_stub = NULL;
+		return stub_dead(s, "resuming", 0);
+	}
+	ret = stub_recv(s, -1);
+	waiting_stub = NULL;
+
+	if (ret == RECV_WAKE) {
+		ret = stub_preempt(s, regs);
+		if (ret == RECV_WAKE)
+			return EV_PREEMPT;
+	}
+	if (ret != RECV_EXC)
+		return stub_dead(s, "waiting", ret);
+
+	state_to_regs(&last.state, regs);
+	if (get_fp(s, regs) != KERN_SUCCESS)
+		return stub_dead(s, "getting FP state", 0);
+
+	ret = stub_exception(s, regs, ev);
+	/* "msr tpidr_el0, xN" needs no help from the kernel proper */
+	if (ret == EV_SET_TLS)
+		goto again;
+	return ret;
+}
+
+static struct um_stub *stub_by_pid(int pid)
+{
+	struct um_stub *s;
+
+	for (s = stubs; s; s = s->next)
+		if (s->pid == pid)
+			return s;
+	return NULL;
+}
+
+static void stub_free(struct um_stub *s)
+{
+	struct um_stub **pp;
+	mach_port_t self = mach_task_self();
+
+	for (pp = &stubs; *pp; pp = &(*pp)->next) {
+		if (*pp == s) {
+			*pp = s->next;
+			break;
+		}
+	}
+	if (s->reply)
+		mach_port_deallocate(self, s->reply);
+	if (s->thread)
+		mach_port_deallocate(self, s->thread);
+	if (s->task)
+		mach_port_deallocate(self, s->task);
+	if (s->port) {
+		mach_port_deallocate(self, s->port);
+		mach_port_mod_refs(self, s->port, MACH_PORT_RIGHT_RECEIVE, -1);
+	}
+	free(s);
+}
+
+/* Kill a stub process and forget it (os_kill_ptraced_process) */
+void um_stub_kill(int pid, int reap)
+{
+	struct um_stub *s = stub_by_pid(pid);
+
+	kill(pid, SIGKILL);
+	if (reap)
+		CATCH_EINTR(waitpid(pid, NULL, 0));
+	if (s)
+		stub_free(s);
+}
+
+/*
+ * A stub process starts here (main() sees UML_STUB_ARG), with every
+ * signal blocked and only the kernel's exception port.  It switches x18
+ * to the custom ABI and traps to the kernel, which empties its address
+ * space; from then on it runs only UML process code and stub pages.
+ */
+/* libsystem_kernel: not in the SDK's headers */
+extern int mach_vm_reclaim_ring_flush(void *ring, uint32_t num_entries);
+
+/*
+ * Have the kernel act now on the memory libmalloc has queued in its
+ * deferred-reclamation ring: stub_setup() is about to remove that memory.
+ */
+static void stub_flush_reclaim_ring(void)
+{
+	mach_vm_address_t addr = 0;
+	mach_vm_size_t size;
+	natural_t depth = 0;
+	vm_region_submap_info_data_64_t info;
+	mach_msg_type_number_t cnt;
+
+	for (;;) {
+		cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+		if (mach_vm_region_recurse(mach_task_self(), &addr, &size,
+					   &depth, (vm_region_recurse_info_t) &info,
+					   &cnt) != KERN_SUCCESS)
+			return;
+		if (info.user_tag == VM_MEMORY_VM_RECLAIM) {
+			mach_vm_reclaim_ring_flush((void *) addr, UINT32_MAX);
+			return;
+		}
+		addr += size;
+	}
+}
+
+void um_stub_main(void)
+{
+	os_set_custom_x18_abi_enabled(true);
+	stub_flush_reclaim_ring();
+	for (;;)
+		__asm__ volatile("brk #0x5a7");	/* UM_BRK_FORKED */
+}
+
+static char stub_exe[PATH_MAX];
+
+static int stub_create(struct um_stub *s)
+{
+	mach_port_t self = mach_task_self();
+	char *argv[] = { stub_exe, UM_STUB_ARG, NULL };
+	char *envp[] = { NULL };
+	posix_spawnattr_t attr;
+	sigset_t blocked, dflt;
+	kern_return_t kr;
+	pid_t pid;
+	int err;
+
+	if (!stub_exe[0]) {
+		uint32_t size = sizeof(stub_exe);
+
+		if (_NSGetExecutablePath(stub_exe, &size))
+			return -ENAMETOOLONG;
+	}
+
+	kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &s->port);
+	if (kr == KERN_SUCCESS)
+		kr = mach_port_insert_right(self, s->port, s->port,
+					    MACH_MSG_TYPE_MAKE_SEND);
+	if (kr != KERN_SUCCESS)
+		return -ENOMEM;
+
+	/*
+	 * Everything blocked but the synchronous signals, left at their
+	 * default (fatal) action: UML takes every trap as an exception first,
+	 * so they only arise when it is gone, and the stub dies with it
+	 * instead of retrying its trap for ever.
+	 */
+	sigfillset(&blocked);
+	sigdelset(&blocked, SIGTRAP);
+	sigdelset(&blocked, SIGSEGV);
+	sigdelset(&blocked, SIGBUS);
+	sigdelset(&blocked, SIGILL);
+	sigdelset(&blocked, SIGFPE);
+	sigfillset(&dflt);
+	err = posix_spawnattr_init(&attr);
+	if (err)
+		return -ENOMEM;
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT |
+				 POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+	posix_spawnattr_setsigmask(&attr, &blocked);
+	posix_spawnattr_setsigdefault(&attr, &dflt);
+	posix_spawnattr_setexceptionports_np(&attr, UM_EXC_MASK, s->port,
+					     EXCEPTION_STATE_IDENTITY |
+					     MACH_EXCEPTION_CODES,
+					     ARM_THREAD_STATE64);
+	err = posix_spawn(&pid, stub_exe, NULL, &attr, argv, envp);
+	posix_spawnattr_destroy(&attr);
+	if (err)
+		return -um_darwin_to_linux_errno(err);
+
+	s->pid = pid;
+	return 0;
+}
+
+/* Empty a new stub's address space and give it the stub pages */
+static uint32_t stub_page[UM_KERN_PAGE_SIZE / 4] __attribute__((aligned(16384)));
+
+static int stub_setup(struct um_stub *s)
+{
+	mach_vm_address_t addr = 0, a;
+	mach_port_t prev;
+	kern_return_t kr;
+
+	kr = mach_port_request_notification(mach_task_self(), s->thread,
+					    MACH_NOTIFY_DEAD_NAME, 1, s->port,
+					    MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev);
+	if (kr != KERN_SUCCESS)
+		return -EINVAL;
+
+	/*
+	 * Everything goes but libmalloc's "deferred reclamation" ring: the
+	 * kernel reads it whenever it likes, and kills the process with a
+	 * guard exception (GUARD_TYPE_VIRT_MEMORY,
+	 * kGUARD_EXC_RECLAIM_COPYIO_FAILURE) if it cannot.  The stub emptied
+	 * it before its first trap (um_stub_main()), so it names no memory
+	 * removed here.  map() keeps UML processes off it.
+	 */
+	for (;;) {
+		mach_vm_size_t size;
+		natural_t depth = 0;
+		vm_region_submap_info_data_64_t info;
+		mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+		if (mach_vm_region_recurse(s->task, &addr, &size, &depth,
+					   (vm_region_recurse_info_t) &info,
+					   &cnt) != KERN_SUCCESS)
+			break;
+		if (addr >= MACH_VM_MAX_ADDRESS)
+			break;
+		if (info.user_tag == VM_MEMORY_VM_RECLAIM &&
+		    s->n_keep < UM_STUB_KEEP) {
+			s->keep[s->n_keep].start = addr;
+			s->keep[s->n_keep].end = addr + size;
+			s->n_keep++;
+		} else {
+			mach_vm_deallocate(s->task, addr, size);
+		}
+		addr += size;
+	}
+
+	/* mach_vm_write copies whole, aligned pages */
+	memset(stub_page, 0, sizeof(stub_page));
+	memcpy(stub_page, stub_code, sizeof(stub_code));
+	a = STUB_CODE;
+	kr = mach_vm_allocate(s->task, &a, UM_KERN_PAGE_SIZE, VM_FLAGS_FIXED);
+	if (kr == KERN_SUCCESS)
+		kr = mach_vm_write(s->task, STUB_CODE, (vm_offset_t) stub_page,
+				   UM_KERN_PAGE_SIZE);
+	if (kr == KERN_SUCCESS)
+		kr = mach_vm_protect(s->task, STUB_CODE, UM_KERN_PAGE_SIZE,
+				     FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+	memset(stub_page, 0, sizeof(stub_page));
+	memcpy(stub_page, stub_tls_tramp, sizeof(stub_tls_tramp));
+	a = STUB_TLS_TRAMP;
+	if (kr == KERN_SUCCESS)
+		kr = mach_vm_allocate(s->task, &a, UM_KERN_PAGE_SIZE,
+				      VM_FLAGS_FIXED);
+	if (kr == KERN_SUCCESS)
+		kr = mach_vm_write(s->task, STUB_TLS_TRAMP,
+				   (vm_offset_t) stub_page, UM_KERN_PAGE_SIZE);
+	if (kr == KERN_SUCCESS)
+		kr = mach_vm_protect(s->task, STUB_TLS_TRAMP, UM_KERN_PAGE_SIZE,
+				     FALSE, VM_PROT_NONE);
+	if (kr != KERN_SUCCESS) {
+		mach_vm_address_t ra = STUB_CODE;
+		mach_vm_size_t rsz = 0;
+		natural_t depth = 0;
+		vm_region_submap_info_data_64_t info;
+		mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+
+		mach_vm_region_recurse(s->task, &ra, &rsz, &depth,
+				       (vm_region_recurse_info_t) &info, &cnt);
+		printk(UM_KERN_ERR "stub %d: cannot map the stub pages: %s "
+		       "(region at 0x%llx+0x%llx prot %x/%x)\n",
+		       s->pid, mach_error_string(kr), ra, rsz, info.protection,
+		       info.max_protection);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+/**
+ * start_userspace() - prepare a new userspace process
+ * @mm_id: The corresponding struct mm_id
+ *
+ * Forks a stub process for the address space and waits until it is
+ * parked in its first exception, emptied.
+ *
+ * Return: 0, or a negative error number.
+ */
+int start_userspace(struct mm_id *mm_id)
+{
+	struct um_stub *s;
+	int err;
+
+	mm_id->host = NULL;
+	mm_id->pid = -1;
+
+	s = calloc(1, sizeof(*s));
+	if (!s)
+		return -ENOMEM;
+	s->tls = ~0UL;
+
+	err = stub_create(s);
+	if (err) {
+		printk(UM_KERN_ERR "%s: cannot fork a stub: %d\n", __func__,
+		       err);
+		stub_free(s);
+		return err;
+	}
+
+	err = -EINVAL;
+	if (stub_recv_exc(s, 10000) != RECV_EXC) {
+		printk(UM_KERN_ERR "%s: stub %d did not start\n", __func__,
+		       s->pid);
+		goto out_kill;
+	}
+	{
+		arm_exception_state64_t es;
+		mach_msg_type_number_t cnt = ARM_EXCEPTION_STATE64_COUNT;
+
+		if (th_get_state(s->thread, ARM_EXCEPTION_STATE64,
+				     (thread_state_t) &es, &cnt) != KERN_SUCCESS ||
+		    last.type != EXC_BREAKPOINT ||
+		    (es.__esr & 0xffff) != UM_BRK_FORKED) {
+			printk(UM_KERN_ERR "%s: stub %d failed to start "
+			       "(exception %d at 0x%llx); is the program signed "
+			       "with the custom x18 ABI entitlement?\n",
+			       __func__, s->pid, last.type, last.state.__pc);
+			goto out_kill;
+		}
+	}
+
+	err = stub_setup(s);
+	if (err)
+		goto out_kill;
+
+	s->next = stubs;
+	stubs = s;
+	mm_id->pid = s->pid;
+	mm_id->host = s;
+	return 0;
+
+out_kill:
+	kill(s->pid, SIGKILL);
+	CATCH_EINTR(waitpid(s->pid, NULL, 0));
+	stub_free(s);
+	return err;
+}
+
+/* UML_TRACE_SYSCALLS=1 in the host environment: log every system call */
+static int trace_syscalls = -1;
+
+void userspace(struct uml_pt_regs *regs)
+{
+	struct stub_event ev;
+	int ret;
+
+	if (trace_syscalls < 0)
+		trace_syscalls = getenv("UML_TRACE_SYSCALLS") != NULL;
+
+	/* Handle any immediate reschedules or signals */
+	interrupt_end();
+
+	while (1) {
+		struct mm_id *mm_id = current_mm_id();
+
+		/*
+		 * At any given time, only one CPU thread can enter the
+		 * turnstile to operate on the same stub process.
+		 */
+		enter_turnstile(mm_id);
+
+		current_mm_sync();
+
+		if (mm_id->pid < 0 || !mm_id->host) {
+			exit_turnstile(mm_id);
+			fatal_sigsegv();
+		}
+		if (((struct um_stub *) mm_id->host)->map_err) {
+			struct um_stub *s = mm_id->host;
+
+			printk(UM_KERN_ERR "%s: cannot map 0x%lx into stub %d: %d\n",
+			       __func__, s->map_err_addr, s->pid, s->map_err);
+			exit_turnstile(mm_id);
+			fatal_sigsegv();
+		}
+
+		ret = stub_run(mm_id->host, regs, &ev);
+
+		exit_turnstile(mm_id);
+
+		regs->is_user = 1;
+		UPT_SYSCALL_NR(regs) = -1; /* Assume: It's not a syscall */
+
+		switch (ret) {
+		case EV_SYSCALL:
+			if (trace_syscalls)
+				printk(UM_KERN_INFO "[%d] syscall %ld (%lx, %lx, %lx, %lx) pc %lx\n",
+				       mm_id->pid, regs->gp[HOST_SYSCALLNO],
+				       regs->gp[HOST_X0], regs->gp[HOST_X0 + 1],
+				       regs->gp[HOST_X0 + 2], regs->gp[HOST_X0 + 3],
+				       regs->gp[HOST_PC]);
+			handle_syscall(regs);
+			if (trace_syscalls)
+				printk(UM_KERN_INFO "[%d]   = %lx\n", mm_id->pid,
+				       regs->gp[HOST_X0]);
+			break;
+		case EV_FAULT:
+			regs->faultinfo = ev.fi;
+			segv(regs->faultinfo, UPT_IP(regs), 1, regs, NULL);
+			break;
+		case EV_SIGNAL: {
+			siginfo_t si;
+
+			memset(&si, 0, sizeof(si));
+			si.si_signo = ev.sig;
+			si.si_code = ev.si_code;
+			regs->faultinfo = ev.fi;
+			relay_signal(ev.sig, (struct siginfo *) &si, regs, NULL);
+			break;
+		}
+		case EV_PREEMPT:
+			break;
+		default:
+			printk(UM_KERN_ERR "%s: stub %d died\n", __func__,
+			       mm_id->pid);
+			fatal_sigsegv();
+		}
+
+		interrupt_end();
+
+		/* Avoid -ERESTARTSYS handling in host */
+		PT_SYSCALL_NR(regs->gp) = -1;
+	}
+}
+
+void new_thread(void *stack, jmp_buf *buf, void (*handler)(void))
+{
+	(*buf)[0].JB_IP = (unsigned long) handler;
+	(*buf)[0].JB_SP = (unsigned long) stack + UM_THREAD_SIZE -
+		16;	/* arm64: sp 16-byte aligned */
+}
+
+#define INIT_JMP_NEW_THREAD 0
+#define INIT_JMP_CALLBACK 1
+#define INIT_JMP_HALT 2
+#define INIT_JMP_REBOOT 3
+
+void switch_threads(jmp_buf *me, jmp_buf *you)
+{
+	unscheduled_userspace_iterations = 0;
+
+	if (UML_SETJMP(me) == 0)
+		UML_LONGJMP(you, 1);
+}
+
+static jmp_buf initial_jmpbuf;
+
+static __thread void (*cb_proc)(void *arg);
+static __thread void *cb_arg;
+static __thread jmp_buf *cb_back;
+
+int start_idle_thread(void *stack, jmp_buf *switch_buf)
+{
+	int n;
+
+	set_handler(SIGWINCH);
+
+	/*
+	 * Can't use UML_SETJMP or UML_LONGJMP here because they save
+	 * and restore signals, with the possible side-effect of
+	 * trying to handle any signals which came when they were
+	 * blocked, which can't be done on this stack.
+	 * Signals must be blocked when jumping back here and restored
+	 * after returning to the jumper.
+	 */
+	n = setjmp(initial_jmpbuf);
+	switch (n) {
+	case INIT_JMP_NEW_THREAD:
+		(*switch_buf)[0].JB_IP = (unsigned long) uml_finishsetup;
+		(*switch_buf)[0].JB_SP = (unsigned long) stack +
+			UM_THREAD_SIZE - 16;	/* arm64: sp 16-byte aligned */
+		break;
+	case INIT_JMP_CALLBACK:
+		(*cb_proc)(cb_arg);
+		longjmp(*cb_back, 1);
+		break;
+	case INIT_JMP_HALT:
+		kmalloc_ok = 0;
+		return 0;
+	case INIT_JMP_REBOOT:
+		kmalloc_ok = 0;
+		return 1;
+	default:
+		printk(UM_KERN_ERR "Bad sigsetjmp return in %s - %d\n",
+		       __func__, n);
+		fatal_sigsegv();
+	}
+	longjmp(*switch_buf, 1);
+
+	/* unreachable */
+	printk(UM_KERN_ERR "impossible long jump!");
+	fatal_sigsegv();
+	return 0;
+}
+
+void initial_thread_cb_skas(void (*proc)(void *), void *arg)
+{
+	jmp_buf here;
+
+	cb_proc = proc;
+	cb_arg = arg;
+	cb_back = &here;
+
+	initial_jmpbuf_lock();
+	if (UML_SETJMP(&here) == 0)
+		UML_LONGJMP(&initial_jmpbuf, INIT_JMP_CALLBACK);
+	initial_jmpbuf_unlock();
+
+	cb_proc = NULL;
+	cb_arg = NULL;
+	cb_back = NULL;
+}
+
+void halt_skas(void)
+{
+	initial_jmpbuf_lock();
+	UML_LONGJMP(&initial_jmpbuf, INIT_JMP_HALT);
+	/* unreachable */
+}
+
+static bool noreboot;
+
+static int __init noreboot_cmd_param(char *str, int *add)
+{
+	*add = 0;
+	noreboot = true;
+	return 0;
+}
+
+__uml_setup("noreboot", noreboot_cmd_param,
+"noreboot\n"
+"    Rather than rebooting, exit always, akin to QEMU's -no-reboot option.\n"
+"    This is useful if you're using CONFIG_PANIC_TIMEOUT in order to catch\n"
+"    crashes in CI\n\n");
+
+void reboot_skas(void)
+{
+	initial_jmpbuf_lock();
+	UML_LONGJMP(&initial_jmpbuf, noreboot ? INIT_JMP_HALT : INIT_JMP_REBOOT);
+	/* unreachable */
+}

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# User Mode Linux on arm64 hosts.  Currently the only supported host OS is
+# macOS (Darwin): the kernel is built as an arm64 ELF shared object and run
+# by a small Mach-O host program that provides arch/um/os-Darwin.
+
+config UML_ARM64
+	def_bool y
+	select ARCH_SUPPORTS_ATOMIC_RMW
+	select HAVE_EFFICIENT_UNALIGNED_ACCESS
+
+	select HAVE_PAGE_SIZE_16KB
+	select UML_HOST_DARWIN
+
+config UML_HOST_DARWIN
+	bool
+	help
+	  Build the host-side ("user") half of UML for macOS.  Those objects
+	  are not linked into vmlinux; vmlinux is linked as an ELF shared
+	  object and loaded by the Mach-O host program.
+
+config 64BIT
+	def_bool y
+
+config GENERIC_HWEIGHT
+	def_bool y
+
+config ARCH_HAS_SC_SIGNALS
+	def_bool n
+
+config ARCH_REUSE_HOST_VSYSCALL_AREA
+	def_bool n
+
+config GENERIC_CSUM
+	def_bool y

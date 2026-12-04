@@ -58,6 +58,9 @@ Running with a disk image: build-darwin/scripts/mkrootfs.sh builds
 build-darwin/alpine.img (Alpine aarch64 minirootfs, busybox init with a
 shell on the console); then, in build-darwin,
   ./linux mem=128M ubd0=alpine.img root=/dev/ubda
+After switching the image to OpenRC (apk add openrc openrc-init), which
+ignores that inittab, build-darwin/scripts/openrc-setup.sh sets up the
+equivalent OpenRC services; shut down with "openrc-shutdown -p now".
 
 Networking: the vector driver (CONFIG_UML_NET_VECTOR) with a host side of
 its own, vector_user.c here.  macOS has none of the Linux transports (tun,

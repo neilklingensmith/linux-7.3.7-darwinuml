@@ -14,6 +14,9 @@
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <sys/time.h>
+#include <unistd.h>
 #include <as-layout.h>
 #include <kern_util.h>
 #include <os.h>
@@ -87,6 +90,12 @@ static int signals_blocked, signals_blocked_pending;
 static __thread unsigned int signals_pending;
 static __thread unsigned int signals_active;
 
+/* SIGALRM bookkeeping, for the timer watchdog (timer_watchdog()) */
+static void start_timer_watchdog(void);
+static volatile unsigned long alrm_main, alrm_fwd, alrm_deferred,
+	alrm_repend, alrm_handled;
+static volatile long long alrm_last_ns;
+
 static void sig_handler(int sig, struct siginfo *si, mcontext_t *mc)
 {
 	int enabled = signals_enabled;
@@ -134,6 +143,8 @@ static void timer_real_alarm_handler(mcontext_t *mc)
 {
 	struct uml_pt_regs regs;
 
+	alrm_handled++;
+	alrm_last_ns = os_nsecs();
 	if (mc != NULL)
 		get_regs_from_mc(&regs, mc);
 	else
@@ -147,6 +158,7 @@ static void timer_alarm_handler(int sig, struct siginfo *unused_si, mcontext_t *
 
 	enabled = signals_enabled;
 	if (!signals_enabled) {
+		alrm_deferred++;
 		signals_pending |= SIGALRM_MASK;
 		return;
 	}
@@ -169,6 +181,7 @@ void deliver_alarm(void) {
 void timer_set_signal_handler(void)
 {
 	set_handler(SIGALRM);
+	start_timer_watchdog();
 }
 
 int os_signals_pending(void)
@@ -241,13 +254,64 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
 	 */
 	if ((sig == SIGALRM || sig == SIGIO || sig == SIGWINCH ||
 	     sig == SIGCHLD) && !pthread_main_np()) {
+		if (sig == SIGALRM)
+			alrm_fwd++;
 		pthread_kill(kernel_pthread, sig);
 		*__error() = save_errno;
 		return;
 	}
+	if (sig == SIGALRM)
+		alrm_main++;
 	(*handlers[sig])(sig, (struct siginfo *)si, mc);
 
 	*__error() = save_errno;
+}
+
+/*
+ * The clock is a one-shot ITIMER_REAL: if its SIGALRM is ever lost, nothing
+ * arms it again and every sleeper in UML sleeps forever (seen with GNOME).
+ * Every second, if no timer interrupt has run for a while and the itimer
+ * is not armed, report the SIGALRM bookkeeping and deliver one: a spurious
+ * timer interrupt is harmless, the kernel just programs the next event.
+ */
+static void *timer_watchdog(void *unused)
+{
+	unsigned long stalls = 0;
+
+	for (;;) {
+		struct itimerval it;
+		long long idle;
+
+		sleep(1);
+		idle = os_nsecs() - alrm_last_ns;
+		if (idle < 3 * 1000000000LL)
+			continue;
+		if (getitimer(ITIMER_REAL, &it) == 0 &&
+		    (it.it_value.tv_sec || it.it_value.tv_usec))
+			continue;	/* armed: just a long sleep */
+		if (stalls++ < 20)
+			fprintf(stderr, "uml: timer stalled %lld ms, itimer "
+				"disarmed; SIGALRM main %lu fwd %lu deferred "
+				"%lu repend %lu handled %lu: restarting it\n",
+				idle / 1000000, alrm_main, alrm_fwd,
+				alrm_deferred, alrm_repend, alrm_handled);
+		alrm_last_ns = os_nsecs();
+		pthread_kill(kernel_pthread, SIGALRM);
+	}
+	return NULL;
+}
+
+static void start_timer_watchdog(void)
+{
+	pthread_t t;
+	sigset_t all, old;
+
+	/* the thread blocks all signals: they go to the kernel thread */
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	alrm_last_ns = os_nsecs();
+	pthread_create(&t, NULL, timer_watchdog, NULL);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
 void set_handler(int sig)
@@ -393,10 +457,23 @@ void unblock_signals(void)
 			sigchld_handler(SIGCHLD, NULL, &regs, NULL);
 		}
 
-		/* Do not reenter the handler */
-
-		if ((save_pending & SIGALRM_MASK) && (!(signals_active & SIGALRM_MASK)))
-			timer_real_alarm_handler(NULL);
+		/*
+		 * Do not reenter the handler, but do not drop the alarm
+		 * either: inside the handler (softirqs run with signals on),
+		 * a short one-shot timer the handler just programmed can
+		 * fire, and as the timer is one-shot, losing its SIGALRM
+		 * stops the clock for good (sleepers never wake).  Leave it
+		 * pending: the handler's own unblock_signals() runs it once
+		 * signals_active is clear again.
+		 */
+		if (save_pending & SIGALRM_MASK) {
+			if (!(signals_active & SIGALRM_MASK))
+				timer_real_alarm_handler(NULL);
+			else {
+				alrm_repend++;
+				signals_pending |= SIGALRM_MASK;
+			}
+		}
 
 		/* Rerun the loop only if there is still pending SIGIO and not in TIMER handler */
 

@@ -15,6 +15,7 @@
 #include <as-layout.h>
 #include <kern_util.h>
 #include <os.h>
+#include <um_codemap.h>
 #include <skas.h>
 
 /*
@@ -173,6 +174,12 @@ retry:
 		if (!(vma->vm_flags & (VM_READ | VM_EXEC)))
 			goto out;
 	}
+
+#ifdef CONFIG_UML_HOST_DARWIN
+	/* which parts of the file's executable pages are code */
+	if ((vma->vm_flags & VM_EXEC) && vma->vm_file)
+		um_codemap_prepare(vma->vm_file);
+#endif
 
 	do {
 		vm_fault_t fault;
@@ -365,6 +372,12 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 		address = 0;
 	}
 
+#ifdef CONFIG_UML_HOST_DARWIN
+	/* writable+executable pages: give the host mapping the access asked */
+	if (!err && is_user)
+		um_wx_fault(current->mm, address, is_write,
+			    fi.error_code & 4 /* instruction fetch */);
+#endif
 	if (!err)
 		goto out;
 	else if (!is_user && arch_fixup(ip, regs))

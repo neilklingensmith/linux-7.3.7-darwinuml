@@ -392,7 +392,8 @@ void um_stub_alarm(int pid)
 		 MACH_PORT_NULL, 0, MACH_PORT_NULL);
 }
 
-enum { EV_DEAD, EV_SYSCALL, EV_FAULT, EV_SIGNAL, EV_PREEMPT, EV_SET_TLS };
+enum { EV_DEAD, EV_SYSCALL, EV_FAULT, EV_SIGNAL, EV_PREEMPT, EV_SET_TLS,
+       EV_EMULATED };
 
 struct stub_event {
 	int sig, si_code;
@@ -482,6 +483,33 @@ static int stub_preempt(struct um_stub *s, struct uml_pt_regs *regs)
 	return RECV_WAKE;
 }
 
+/*
+ * A system register read that macOS traps but Linux lets user space do
+ * (ESR class 0x18).  macOS traps EL0 reads of CTR_EL0, the cache type
+ * register, which code generators (JITs, libgcc's __clear_cache) read to
+ * size their cache maintenance; Linux's arm64 kernel emulates the same read
+ * when it traps.  The value is conservative: 64-byte minimum D and I cache
+ * lines (Apple's are 128: smaller only means redundant cache operations),
+ * and no DIC/IDC, so cache maintenance is never skipped.
+ */
+#define UM_CTR_EL0	0x8444c004ul
+
+static bool emulate_mrs(uint32_t esr, struct uml_pt_regs *regs)
+{
+	/* ISS: Op0 [21:20] Op2 [19:17] Op1 [16:14] CRn [13:10] Rt [9:5]
+	 * CRm [4:1] direction [0] (1: read) */
+	uint32_t iss = esr & 0x1ffffff;
+	unsigned int rt = (iss >> 5) & 31;
+	const uint32_t ctr_el0 = (3 << 20) | (1 << 17) | (3 << 14) | 1;
+
+	if ((iss & ~(31u << 5)) != ctr_el0)
+		return false;
+	if (rt != 31)
+		regs->gp[HOST_X0 + rt] = UM_CTR_EL0;
+	regs->gp[HOST_PC] += 4;
+	return true;
+}
+
 /* Fill in the event for an exception the stub raised */
 static int stub_exception(struct um_stub *s, struct uml_pt_regs *regs,
 			  struct stub_event *ev)
@@ -532,6 +560,8 @@ static int stub_exception(struct um_stub *s, struct uml_pt_regs *regs,
 			ev->fi.error_code |= 2;		/* WnR, not cache op */
 		return EV_FAULT;
 	case EXC_BAD_INSTRUCTION:
+		if (ec == 0x18 && emulate_mrs(es.__esr, regs))
+			return EV_EMULATED;
 		ev->sig = L_SIGILL;
 		ev->si_code = L_ILL_ILLOPC;
 		ev->fi.addr = regs->gp[HOST_PC];
@@ -625,8 +655,8 @@ again:
 		return stub_dead(s, "getting FP state", 0);
 
 	ret = stub_exception(s, regs, ev);
-	/* "msr tpidr_el0, xN" needs no help from the kernel proper */
-	if (ret == EV_SET_TLS)
+	/* "msr tpidr_el0, xN" and emulated mrs need no help from the kernel */
+	if (ret == EV_SET_TLS || ret == EV_EMULATED)
 		goto again;
 	return ret;
 }

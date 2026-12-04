@@ -11,7 +11,9 @@
  * Code pages cannot be: the process's system calls only reach the kernel
  * because every "svc" in its code is rewritten into a "brk", which the
  * kernel receives as a Mach exception.  An executable page is therefore a
- * private, rewritten copy of the physical page.  It stays correct because
+ * private, rewritten copy of the physical page.  For pages of ELF files only
+ * the code sections are rewritten, not data that shares their segment
+ * (../codemap.c).  It stays correct because
  * nothing is ever mapped writable and executable at once (macOS forbids
  * it), so a page's content can only change while it is not executable, and
  * making it executable again maps a fresh copy.
@@ -25,6 +27,7 @@
 #include <os.h>
 #include <skas.h>
 #include <as-layout.h>
+#include <um_codemap.h>
 #include "darwin_skas.h"
 
 int syscall_stub_flush(struct mm_id *mm_idp)
@@ -81,8 +84,34 @@ unsigned long um_patch_code(uint32_t *insn, unsigned long n)
 #define CODE_CHUNK (4 * UM_KERN_PAGE_SIZE)
 static uint32_t code_buf[CODE_CHUNK / 4] __attribute__((aligned(16384)));
 
+/*
+ * Rewrite the code in a chunk of an executable mapping: the ranges in code
+ * (byte offsets from virt), or all of it if code is NULL or says so.
+ */
+static void patch_chunk(uint32_t *buf, unsigned long done, unsigned long n,
+			const struct um_code_ranges *code)
+{
+	int i;
+
+	if (!code || code->n == UM_CODE_ALL) {
+		um_patch_code(buf, n / 4);
+		return;
+	}
+	for (i = 0; i < code->n; i++) {
+		unsigned long s = code->r[i].start, t = code->r[i].end;
+
+		s = s < done ? done : s;
+		t = t > done + n ? done + n : t;
+		s = (s + 3) & ~3UL;		/* instructions are aligned */
+		t &= ~3UL;
+		if (s < t)
+			um_patch_code(buf + (s - done) / 4, (t - s) / 4);
+	}
+}
+
 static int map_code(struct um_stub *s, unsigned long virt, unsigned long len,
-		    int prot, int phys_fd, unsigned long long offset)
+		    int prot, int phys_fd, unsigned long long offset,
+		    const struct um_code_ranges *code)
 {
 	mach_vm_address_t addr = virt;
 	unsigned long done;
@@ -102,7 +131,7 @@ static int map_code(struct um_stub *s, unsigned long virt, unsigned long len,
 		if (!src)
 			return -EINVAL;
 		memcpy(code_buf, src, n);
-		um_patch_code(code_buf, n / 4);
+		patch_chunk(code_buf, done, n, code);
 		kr = mach_vm_write(s->task, virt + done, (vm_offset_t) code_buf,
 				   n);
 		if (kr_report("write code", virt + done, kr) != KERN_SUCCESS)
@@ -127,8 +156,10 @@ static int map_failed(struct um_stub *s, unsigned long virt, int err)
 	return err;
 }
 
-int map(struct mm_id *mm_idp, unsigned long virt, unsigned long len, int prot,
-	int phys_fd, unsigned long long offset)
+static int map_ranges(struct mm_id *mm_idp, unsigned long virt,
+		      unsigned long len, int prot, int phys_fd,
+		      unsigned long long offset,
+		      const struct um_code_ranges *code)
 {
 	struct um_stub *s = mm_idp->host;
 	mach_vm_address_t addr = virt;
@@ -150,7 +181,8 @@ int map(struct mm_id *mm_idp, unsigned long virt, unsigned long len, int prot,
 	 */
 	if ((prot & UM_PROT_EXEC) && !(prot & UM_PROT_WRITE))
 		return map_failed(s, virt,
-				  map_code(s, virt, len, prot, phys_fd, offset));
+				  map_code(s, virt, len, prot, phys_fd, offset,
+					   code));
 
 	if (prot & UM_PROT_READ)
 		cur |= VM_PROT_READ;
@@ -164,6 +196,21 @@ int map(struct mm_id *mm_idp, unsigned long virt, unsigned long len, int prot,
 			 VM_INHERIT_NONE);
 	kr_report("map data", virt, kr);
 	return map_failed(s, virt, kr_to_errno(kr));
+}
+
+int map(struct mm_id *mm_idp, unsigned long virt, unsigned long len, int prot,
+	int phys_fd, unsigned long long offset)
+{
+	return map_ranges(mm_idp, virt, len, prot, phys_fd, offset, NULL);
+}
+
+/* map() for an executable page, rewriting only its code (um_codemap.h) */
+int map_code_ranges(struct mm_id *mm_idp, unsigned long virt,
+		    unsigned long len, int prot, int phys_fd,
+		    unsigned long long offset,
+		    const struct um_code_ranges *code)
+{
+	return map_ranges(mm_idp, virt, len, prot, phys_fd, offset, code);
 }
 
 int unmap(struct mm_id *mm_idp, unsigned long addr, unsigned long len)

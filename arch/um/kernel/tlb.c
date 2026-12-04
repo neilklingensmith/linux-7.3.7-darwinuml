@@ -14,6 +14,7 @@
 #include <os.h>
 #include <skas.h>
 #include <kern_util.h>
+#include <um_codemap.h>
 
 struct vm_ops {
 	struct mm_id *mm_idp;
@@ -78,6 +79,17 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 			       (w ? UM_PROT_WRITE : 0) |
 			       (x ? UM_PROT_EXEC : 0);
 
+#ifdef CONFIG_UML_HOST_DARWIN
+			/* rewrite only the code in executable pages of files */
+			if (x && ops->mmap == map) {
+				struct um_code_ranges code;
+
+				um_codemap_lookup(pte_page(*pte), &code);
+				ret = map_code_ranges(ops->mm_idp, addr,
+						      PAGE_SIZE, prot, fd,
+						      offset, &code);
+			} else
+#endif
 			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
 					prot, fd, offset);
 		} else
@@ -156,6 +168,60 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
 	} while (p4d++, addr = next, ((addr < end) && !ret));
 	return ret;
 }
+
+#ifdef CONFIG_UML_HOST_DARWIN
+/*
+ * macOS maps no page writable and executable at once, so the host mapping
+ * of a writable+executable page (a JIT's code buffer) is one or the other:
+ * map() makes it writable, and executing from it faults.  The kernel sees
+ * such a fault as spurious, as the page table allows the access, so here,
+ * after the fault is handled, the host mapping is switched to what was
+ * asked: executable (the rewritten copy, see um_codemap.h) for an
+ * instruction fetch, writable for a write.
+ */
+void um_wx_fault(struct mm_struct *mm, unsigned long address, int is_write,
+		 int is_exec)
+{
+	struct um_code_ranges code;
+	unsigned long addr = address & PAGE_MASK;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *pte;
+	__u64 offset;
+	int fd;
+
+	if (!is_write && !is_exec)
+		return;
+	guard(spinlock_irqsave)(&mm->page_table_lock);
+	pgd = pgd_offset(mm, addr);
+	if (!pgd_present(*pgd))
+		return;
+	p4d = p4d_offset(pgd, addr);
+	pud = pud_offset(p4d, addr);
+	if (!pud_present(*pud))
+		return;
+	pmd = pmd_offset(pud, addr);
+	if (!pmd_present(*pmd))
+		return;
+	pte = pte_offset_kernel(pmd, addr);
+	if (!pte_present(*pte) || !pte_write(*pte) || !pte_exec(*pte) ||
+	    !pte_young(*pte))
+		return;
+	if (is_write && !pte_dirty(*pte))
+		return;		/* the fault made it dirty: a sync is due */
+
+	fd = phys_mapping(pte_val(*pte) & PAGE_MASK, &offset);
+	if (is_exec) {
+		um_codemap_lookup(pte_page(*pte), &code);
+		map_code_ranges(&mm->context.id, addr, PAGE_SIZE,
+				UM_PROT_READ | UM_PROT_EXEC, fd, offset, &code);
+	} else
+		map(&mm->context.id, addr, PAGE_SIZE,
+		    UM_PROT_READ | UM_PROT_WRITE, fd, offset);
+}
+#endif
 
 int um_tlb_sync(struct mm_struct *mm)
 {

@@ -8,6 +8,8 @@ config UML_ARM64
 	def_bool y
 	select ARCH_SUPPORTS_ATOMIC_RMW
 	select HAVE_EFFICIENT_UNALIGNED_ACCESS
+	# the arm64 system call ABI: clone(flags, sp, ptid, tls, ctid)
+	select CLONE_BACKWARDS
 
 	select HAVE_PAGE_SIZE_16KB
 	select UML_HOST_DARWIN

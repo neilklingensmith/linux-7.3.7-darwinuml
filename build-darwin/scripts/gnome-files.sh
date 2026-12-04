@@ -1,0 +1,93 @@
+#!/bin/bash
+# Configure the tree $ROOT that mkgnome.sh installed GNOME into, for UML:
+# busybox init (a root shell on tty0, the UML console), the mounts and
+# daemons GNOME needs, and a user "gnome" whose headless GNOME session is
+# served over RDP on port 3389 (username and password: RDP_USER, RDP_PASS).
+set -e
+R=${ROOT:?}
+# commands run in the chroot need Alpine's PATH, not the build host's
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+RDP_USER=${RDP_USER:-gnome}
+RDP_PASS=${RDP_PASS:-gnome}
+
+mv $R/etc/inittab $R/etc/inittab.alpine
+cat > $R/etc/inittab <<'EOF'
+# UML inittab for the GNOME image (Alpine's original: /etc/inittab.alpine)
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -t sysfs sysfs /sys
+::sysinit:/bin/mount -o remount,rw /
+::sysinit:/bin/mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
+::sysinit:/bin/mkdir -p /dev/pts /dev/shm
+::sysinit:/bin/mount -t devpts -o gid=5,mode=0620 devpts /dev/pts
+::sysinit:/bin/mount -t tmpfs -o nosuid,nodev,mode=1777 tmpfs /dev/shm
+::sysinit:/bin/mount -t cgroup2 cgroup2 /sys/fs/cgroup
+# no udev: open /dev/fuse to users, as udev would (grd's clipboard)
+::sysinit:/bin/chmod 666 /dev/fuse
+::sysinit:/bin/hostname uml
+::sysinit:/sbin/ifup lo
+::sysinit:/bin/sh -c '[ ! -e /sys/class/net/vec0 ] || /sbin/ifup vec0'
+::sysinit:/bin/sh -c 'mkdir -p /run/dbus && /usr/bin/dbus-daemon --system'
+::once:/usr/local/sbin/gnome-rdp
+tty0::respawn:/bin/sh -l
+::shutdown:/bin/umount -a -r
+EOF
+echo uml > $R/etc/hostname
+cat > $R/etc/network/interfaces <<'EOF'
+auto lo
+iface lo inet loopback
+
+iface vec0 inet dhcp
+EOF
+
+# the system user grdctl and gnome-remote-desktop's D-Bus policy expect
+# (Alpine's package doesn't create it; grdctl crashes without it)
+chroot $R sh -c 'getent passwd gnome-remote-desktop >/dev/null ||
+	adduser -S -D -H -h /var/lib/gnome-remote-desktop -s /sbin/nologin \
+		-G nogroup gnome-remote-desktop' || true
+chroot $R adduser -D -g "GNOME" $RDP_USER
+for g in video input audio; do chroot $R addgroup $RDP_USER $g; done
+
+mkdir -p $R/usr/local/sbin
+# as root: the user's runtime directory, then the session
+cat > $R/usr/local/sbin/gnome-rdp <<EOF
+#!/bin/sh
+# Start the headless GNOME session of $RDP_USER, served over RDP (3389).
+# Its log: /var/log/gnome-rdp.log
+U=$RDP_USER
+D=/run/user/\$(id -u \$U)
+mkdir -p \$D && chown \$U:\$U \$D && chmod 700 \$D
+exec su -s /bin/sh \$U -c /usr/local/bin/gnome-rdp-session \\
+	> /var/log/gnome-rdp.log 2>&1
+EOF
+# as the user: a D-Bus session around everything
+cat > $R/usr/local/bin/gnome-rdp-session <<'EOF'
+#!/bin/sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome
+cd
+exec dbus-run-session -- /usr/local/bin/gnome-rdp-inner
+EOF
+cat > $R/usr/local/bin/gnome-rdp-inner <<EOF
+#!/bin/sh
+set -x
+pipewire &
+wireplumber &
+# first start: a TLS certificate and the RDP settings
+G=\$HOME/.local/share/gnome-remote-desktop
+if [ ! -f \$G/tls.crt ]; then
+	mkdir -p \$G
+	openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509 \\
+		-subj /CN=uml -out \$G/tls.crt -keyout \$G/tls.key
+	grdctl --headless rdp set-tls-cert \$G/tls.crt
+	grdctl --headless rdp set-tls-key \$G/tls.key
+	grdctl --headless rdp set-credentials $RDP_USER $RDP_PASS
+	grdctl --headless rdp disable-view-only
+fi
+# "grdctl --headless rdp enable" also enables a systemd unit, and fails here
+gsettings set org.gnome.desktop.remote-desktop.rdp.headless enable true
+gnome-shell --headless --wayland --no-x11 --virtual-monitor 1920x1080 &
+sleep 10
+exec /usr/libexec/gnome-remote-desktop-daemon --headless
+EOF
+chmod 755 $R/usr/local/sbin/gnome-rdp $R/usr/local/bin/gnome-rdp-session \
+	$R/usr/local/bin/gnome-rdp-inner

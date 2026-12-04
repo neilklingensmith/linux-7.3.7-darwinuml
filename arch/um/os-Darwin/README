@@ -48,11 +48,16 @@ Requirements and limits of UML processes:
   - Nothing can be mapped below 4 GiB in a macOS process, so
     mmap_min_addr is 4 GiB: non-PIE binaries (loaded at 0x400000) do not
     run.  PIE binaries, static-pie included, do.
-  - No mapping is writable and executable at once: a W+X page is mapped
-    writable only, and executing it faults (JITs need to switch).
+  - No mapping is writable and executable at once.  A W+X page (a JIT's
+    code buffer) is mapped one way or the other and switched on each fault
+    that needs the other (um_wx_fault() in kernel/tlb.c): executable for an
+    instruction fetch, writable for a write.
   - Code pages are private copies with svc and tpidr_el0 accesses
-    rewritten; data words that happen to look like those instructions in
-    an executable mapping are rewritten too.
+    rewritten.  For pages of ELF files only the SHF_EXECINSTR sections are
+    rewritten (codemap.c), not data sharing their segment; anonymous code
+    (JIT output) is rewritten whole.
+  - macOS traps EL0 reads of CTR_EL0, which Linux allows; the read is
+    emulated (emulate_mrs() in skas/process.c).
 
 Running with a disk image: build-darwin/scripts/mkrootfs.sh builds
 build-darwin/alpine.img (Alpine aarch64 minirootfs, busybox init with a
@@ -78,6 +83,16 @@ build-darwin/scripts/run-net.sh starts it, runs UML with vec0 on it and
 stops it afterwards; FWD="8022:22" forwards 127.0.0.1:8022 to port 22 in
 UML.  Inside, vec0 gets 192.168.127.2 by DHCP; the gateway and DNS server
 is 192.168.127.1, and 192.168.127.254 is the Mac's localhost.
+
+GNOME: build-darwin/scripts/mkgnome.sh builds build-darwin/gnome.img, an
+Alpine image with GNOME Shell running headless (llvmpipe, a 1920x1080
+virtual monitor) under busybox init, served over RDP by
+gnome-remote-desktop (user and password gnome/gnome; gnome-files.sh holds
+the setup).  build-darwin/scripts/run-gnome.sh boots it (4G) with port
+3389 forwarded; after about a minute connect with
+  sdl-freerdp /v:localhost /u:gnome /p:gnome /cert:ignore
+The console stays a root shell; the session's log is
+/var/log/gnome-rdp.log.
 
 Building: see build-darwin/scripts (kbuild-vm.sh builds vmlinux in a Linux
 VM, fetch.sh copies its products back, then

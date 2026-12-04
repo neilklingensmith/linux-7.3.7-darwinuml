@@ -85,7 +85,9 @@ if [ ! -f \$G/tls.crt ]; then
 fi
 # "grdctl --headless rdp enable" also enables a systemd unit, and fails here
 gsettings set org.gnome.desktop.remote-desktop.rdp.headless enable true
-gnome-shell --headless --wayland --no-x11 --virtual-monitor 1920x1080 &
+# no monitor of its own: the RDP client's (a virtual monitor that
+# gnome-remote-desktop adds) is then the primary one, with the top bar
+gnome-shell --headless --wayland --no-x11 &
 sleep 10
 exec /usr/libexec/gnome-remote-desktop-daemon --headless
 EOF

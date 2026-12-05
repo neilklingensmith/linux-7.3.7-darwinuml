@@ -3,3 +3,5 @@
 /*
 !/.gitignore
 !/scripts/
+# the full kernel configuration of the last build (fetch.sh refreshes it)
+!/kernel.config

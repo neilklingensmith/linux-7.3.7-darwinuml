@@ -4,15 +4,27 @@
  *
  *   vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]
  *
- * gives UML a KMS display device (/dev/dri/card0) of one fixed mode, a
- * keyboard and an absolute pointer (a tablet), and has the host listen on
- * ADDR:PORT (default 127.0.0.1) for VNC clients, who see the screen and
- * drive the keyboard and pointer.  Compositors (mutter, ...) use it as
- * they would a simple display with no GPU: they render in software into
- * dumb buffers.  There is no text console on it (UML has no VTs).
+ * gives UML a KMS display device (/dev/dri/card0), a keyboard and an
+ * absolute pointer (a tablet), and has the host listen on ADDR:PORT
+ * (default 127.0.0.1) for VNC clients, who see the screen and drive the
+ * keyboard and pointer.  Compositors (mutter, ...) use it as they would a
+ * simple display with no GPU: they render in software into dumb buffers.
+ * There is no text console on it (UML has no VTs).
  *
  * The screen lives in the host (vnc_user.h): each commit copies the
  * damaged parts of the framebuffer there.
+ *
+ * Size: the display offers the usual monitor modes up to 3840x2400, and
+ * a preferred one: WIDTHxHEIGHT at first, then the size a VNC client last
+ * asked for (its window's, with ExtendedDesktopSize).  A mode change made
+ * in the guest (GNOME's display settings) resizes the host's screen, and
+ * clients follow it.  A client's request becomes a hotplug event that
+ * makes the compositor take the preferred mode: the connector has
+ * "hotplug_mode_update" set (as QEMU's virtual GPUs do), so mutter
+ * reconfigures on hotplug rather than restore its stored configuration.
+ * It still keeps its current mode while that is on offer, so for a short
+ * while (until the new mode is set, or VNC_SWITCH_TIMEOUT) the display
+ * offers the requested mode alone, then the full list again.
  */
 #include <linux/init.h>
 #include <linux/input.h>
@@ -26,6 +38,7 @@
 #include <drm/drm_connector.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_file.h>
 #include <drm/drm_format_helper.h>
 #include <drm/drm_fourcc.h>
@@ -46,6 +59,13 @@
 #include "vnc_user.h"
 
 #define DRIVER_NAME	"umvnc"
+/* the largest of the usual monitor modes offered */
+#define VNC_LIST_WIDTH	3840
+#define VNC_LIST_HEIGHT	2400
+/* the full mode list comes back this long after a client's request */
+#define VNC_SWITCH_TIMEOUT	(10 * HZ)
+/* the tablet's coordinates: 0..VNC_ABS_MAX across the screen */
+#define VNC_ABS_MAX	0x7fff
 
 static struct {
 	char addr[64];
@@ -74,7 +94,8 @@ static int __init vnc_setup(char *str)
 		if (!strncmp(opt, "password=", 9)) {
 			strscpy(vnc.password, opt + 9);
 		} else if (sscanf(opt, "%dx%d", &w, &h) == 2 &&
-			   w >= 320 && h >= 200 && w <= 8192 && h <= 8192) {
+			   w >= VNC_MIN_WIDTH && h >= VNC_MIN_HEIGHT &&
+			   w <= VNC_MAX_WIDTH && h <= VNC_MAX_HEIGHT) {
 			vnc.width = w;
 			vnc.height = h;
 		} else {
@@ -91,7 +112,8 @@ __setup("vnc=", vnc_setup);
 __uml_help(vnc_setup,
 "vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]\n"
 "    A display (KMS device, keyboard, pointer) served to VNC clients on\n"
-"    ADDR:PORT (default address 127.0.0.1, size 1280x800).\n\n"
+"    ADDR:PORT (default address 127.0.0.1); its preferred mode is\n"
+"    WIDTHxHEIGHT (default 1280x800), or the size a client asks for.\n\n"
 );
 
 struct vnc_device {
@@ -100,10 +122,22 @@ struct vnc_device {
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
+	struct drm_property *hotplug_mode_update;
 	struct input_dev *keyboard;
 	struct input_dev *pointer;
 	int buttons;
+	struct work_struct hotplug_work;	/* a hotplug event */
+	struct delayed_work restore_work;	/* the full mode list back */
+	spinlock_t lock;			/* the fields below */
+	int cur_width, cur_height;		/* the host's screen */
+	int pref_width, pref_height;		/* the preferred mode */
+	bool switching;				/* offering only that */
 };
+
+static inline struct vnc_device *to_vnc(struct drm_device *dev)
+{
+	return container_of(dev, struct vnc_device, dev);
+}
 
 /*
  * The host side takes a pthread mutex: hold it with interrupts off, so that
@@ -125,6 +159,29 @@ static void vnc_blank(int blank)
 	local_irq_save(flags);
 	vnc_user_blank(blank);
 	local_irq_restore(flags);
+}
+
+/*
+ * A mode of width x height is being set: resize the host's screen to it.
+ * Once the mode a client asked for is set, offer the full list again.
+ */
+static void vnc_set_size(struct vnc_device *vd, int width, int height)
+{
+	unsigned long flags;
+	bool restore = false;
+
+	spin_lock_irqsave(&vd->lock, flags);
+	if (width != vd->cur_width || height != vd->cur_height) {
+		vd->cur_width = width;
+		vd->cur_height = height;
+		vnc_user_resize(width, height);
+	}
+	if (vd->switching && width == vd->pref_width &&
+	    height == vd->pref_height)
+		restore = true;
+	spin_unlock_irqrestore(&vd->lock, flags);
+	if (restore)
+		mod_delayed_work(system_wq, &vd->restore_work, HZ);
 }
 
 /* ---- display ---- */
@@ -165,15 +222,24 @@ static void vnc_plane_atomic_update(struct drm_plane *plane,
 	struct drm_shadow_plane_state *shadow =
 		to_drm_shadow_plane_state(plane_state);
 	struct drm_framebuffer *fb = plane_state->fb;
+	struct vnc_device *vd = to_vnc(plane->dev);
 	struct drm_atomic_helper_damage_iter iter;
-	const unsigned int pitch = vnc.width * 4;
+	struct drm_crtc_state *crtc_state;
+	unsigned int pitch;
 	struct drm_rect damage;
-	int dx, dy, idx;
+	int dx, dy, idx, width, height;
 
-	if (!fb || !plane_state->visible)
+	if (!fb || !plane_state->visible || !plane_state->crtc)
 		return;
 	if (!drm_dev_enter(plane->dev, &idx))
 		return;
+
+	/* planes are updated before CRTCs are enabled: the mode may be new */
+	crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+	width = crtc_state->mode.hdisplay;
+	height = crtc_state->mode.vdisplay;
+	vnc_set_size(vd, width, height);
+	pitch = width * 4;
 
 	/* framebuffer -> screen coordinates */
 	dx = plane_state->dst.x1 - (plane_state->src.x1 >> 16);
@@ -184,8 +250,8 @@ static void vnc_plane_atomic_update(struct drm_plane *plane,
 		struct iosys_map map;
 
 		drm_rect_translate(&dst, dx, dy);
-		if (dst.x1 < 0 || dst.y1 < 0 || dst.x2 > vnc.width ||
-		    dst.y2 > vnc.height || !drm_rect_visible(&dst))
+		if (dst.x1 < 0 || dst.y1 < 0 || dst.x2 > width ||
+		    dst.y2 > height || !drm_rect_visible(&dst))
 			continue;
 		iosys_map_set_vaddr(&map, vnc.screen + dst.y1 * pitch +
 				    dst.x1 * 4);
@@ -223,6 +289,11 @@ static int vnc_crtc_atomic_check(struct drm_crtc *crtc,
 static void vnc_crtc_atomic_enable(struct drm_crtc *crtc,
 				   struct drm_atomic_commit *state)
 {
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(state, crtc);
+
+	vnc_set_size(to_vnc(crtc->dev), crtc_state->mode.hdisplay,
+		     crtc_state->mode.vdisplay);
 	vnc_blank(0);
 	drm_crtc_vblank_on(crtc);
 }
@@ -255,14 +326,13 @@ static const struct drm_encoder_funcs vnc_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
-/* the one mode: the screen's size at 60 Hz */
-static int vnc_connector_get_modes(struct drm_connector *connector)
+/* a mode of w x h at 60 Hz */
+static struct drm_display_mode *vnc_mode(struct drm_device *dev, int w, int h)
 {
-	struct drm_display_mode *mode = drm_mode_create(connector->dev);
-	int w = vnc.width, h = vnc.height;
+	struct drm_display_mode *mode = drm_mode_create(dev);
 
 	if (!mode)
-		return 0;
+		return NULL;
 	mode->hdisplay = w;
 	mode->hsync_start = w + 48;
 	mode->hsync_end = w + 80;
@@ -272,13 +342,50 @@ static int vnc_connector_get_modes(struct drm_connector *connector)
 	mode->vsync_end = h + 9;
 	mode->vtotal = h + 23;
 	mode->clock = mode->htotal * mode->vtotal * 60 / 1000;
-	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+	mode->type = DRM_MODE_TYPE_DRIVER;
 	drm_mode_set_name(mode);
-	drm_mode_probed_add(connector, mode);
+	return mode;
+}
+
+/*
+ * The preferred mode, and (unless a client's request is being switched to)
+ * the usual monitor modes but those of its size
+ */
+static int vnc_connector_get_modes(struct drm_connector *connector)
+{
+	struct vnc_device *vd = to_vnc(connector->dev);
+	struct drm_display_mode *mode, *t;
+	int w, h, count = 0;
+	bool switching;
+
+	spin_lock_irq(&vd->lock);
+	w = vd->pref_width;
+	h = vd->pref_height;
+	switching = vd->switching;
+	spin_unlock_irq(&vd->lock);
+
+	if (!switching) {
+		count = drm_add_modes_noedid(connector, VNC_LIST_WIDTH,
+					     VNC_LIST_HEIGHT);
+		list_for_each_entry_safe(mode, t, &connector->probed_modes,
+					 head) {
+			if (mode->hdisplay == w && mode->vdisplay == h) {
+				list_del(&mode->head);
+				drm_mode_destroy(connector->dev, mode);
+				count--;
+			}
+		}
+	}
+	mode = vnc_mode(connector->dev, w, h);
+	if (mode) {
+		mode->type |= DRM_MODE_TYPE_PREFERRED;
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
 	/* 96 dpi */
 	connector->display_info.width_mm = w * 254 / 960;
 	connector->display_info.height_mm = h * 254 / 960;
-	return 1;
+	return count;
 }
 
 static const struct drm_connector_helper_funcs vnc_connector_helper_funcs = {
@@ -296,7 +403,9 @@ static const struct drm_connector_funcs vnc_connector_funcs = {
 static enum drm_mode_status vnc_mode_valid(struct drm_device *dev,
 					   const struct drm_display_mode *mode)
 {
-	if (mode->hdisplay != vnc.width || mode->vdisplay != vnc.height)
+	if (mode->hdisplay < VNC_MIN_WIDTH || mode->vdisplay < VNC_MIN_HEIGHT)
+		return MODE_BAD;
+	if (mode->hdisplay > VNC_MAX_WIDTH || mode->vdisplay > VNC_MAX_HEIGHT)
 		return MODE_BAD;
 	return MODE_OK;
 }
@@ -316,10 +425,10 @@ static int vnc_display_init(struct vnc_device *vd)
 	ret = drmm_mode_config_init(dev);
 	if (ret)
 		return ret;
-	dev->mode_config.min_width = vnc.width;
-	dev->mode_config.min_height = vnc.height;
-	dev->mode_config.max_width = vnc.width;
-	dev->mode_config.max_height = vnc.height;
+	dev->mode_config.min_width = VNC_MIN_WIDTH;
+	dev->mode_config.min_height = VNC_MIN_HEIGHT;
+	dev->mode_config.max_width = VNC_MAX_WIDTH;
+	dev->mode_config.max_height = VNC_MAX_HEIGHT;
 	dev->mode_config.preferred_depth = 24;
 	dev->mode_config.funcs = &vnc_mode_config_funcs;
 
@@ -352,6 +461,14 @@ static int vnc_display_init(struct vnc_device *vd)
 	ret = drm_connector_attach_encoder(&vd->connector, &vd->encoder);
 	if (ret)
 		return ret;
+	/* what qxl and vmwgfx call it; mutter looks for it by name */
+	vd->hotplug_mode_update =
+		drm_property_create_range(dev, DRM_MODE_PROP_IMMUTABLE,
+					  "hotplug_mode_update", 0, 1);
+	if (!vd->hotplug_mode_update)
+		return -ENOMEM;
+	drm_object_attach_property(&vd->connector.base,
+				   vd->hotplug_mode_update, 1);
 
 	ret = drm_vblank_init(dev, 1);
 	if (ret)
@@ -372,16 +489,63 @@ static const struct drm_driver vnc_driver = {
 	DRM_GEM_SHMEM_DRIVER_OPS,
 };
 
+/* ---- size requests ---- */
+
+static void vnc_hotplug_work(struct work_struct *work)
+{
+	struct vnc_device *vd = container_of(work, struct vnc_device,
+					     hotplug_work);
+
+	drm_kms_helper_hotplug_event(&vd->dev);
+}
+
+static void vnc_restore_work(struct work_struct *work)
+{
+	struct vnc_device *vd = container_of(to_delayed_work(work),
+					     struct vnc_device, restore_work);
+	bool was;
+
+	spin_lock_irq(&vd->lock);
+	was = vd->switching;
+	vd->switching = false;
+	spin_unlock_irq(&vd->lock);
+	if (was)
+		drm_kms_helper_hotplug_event(&vd->dev);
+}
+
+/* a client asks for a screen of w x h (from the IRQ) */
+static void vnc_request_size(struct vnc_device *vd, int w, int h)
+{
+	if (w < VNC_MIN_WIDTH || h < VNC_MIN_HEIGHT ||
+	    w > VNC_MAX_WIDTH || h > VNC_MAX_HEIGHT)
+		return;
+	spin_lock(&vd->lock);
+	vd->pref_width = w;
+	vd->pref_height = h;
+	vd->switching = true;
+	spin_unlock(&vd->lock);
+	schedule_work(&vd->hotplug_work);
+	mod_delayed_work(system_wq, &vd->restore_work, VNC_SWITCH_TIMEOUT);
+}
+
 /* ---- input ---- */
 
 static void vnc_pointer(struct vnc_device *vd, struct vnc_event *ev)
 {
 	struct input_dev *in = vd->pointer;
 	int mask = ev->value2, pressed = mask & ~vd->buttons;
+	int w, h;
 
 	if (ev->code >= 0 && ev->value >= 0) {
-		input_report_abs(in, ABS_X, ev->code);
-		input_report_abs(in, ABS_Y, ev->value);
+		/* screen -> tablet coordinates */
+		spin_lock(&vd->lock);
+		w = vd->cur_width;
+		h = vd->cur_height;
+		spin_unlock(&vd->lock);
+		input_report_abs(in, ABS_X, min(ev->code, w - 1) *
+				 VNC_ABS_MAX / (w - 1));
+		input_report_abs(in, ABS_Y, min(ev->value, h - 1) *
+				 VNC_ABS_MAX / (h - 1));
 	}
 	input_report_key(in, BTN_LEFT, mask & 1);
 	input_report_key(in, BTN_MIDDLE, mask & 2);
@@ -416,6 +580,9 @@ static irqreturn_t vnc_interrupt(int irq, void *data)
 		case VNC_EV_POINTER:
 			vnc_pointer(vd, &ev);
 			break;
+		case VNC_EV_RESIZE:
+			vnc_request_size(vd, ev.code, ev.value);
+			break;
 		}
 	}
 	return IRQ_HANDLED;
@@ -449,8 +616,9 @@ static int vnc_input_init(struct device *parent, struct vnc_device *vd)
 	input_set_capability(ptr, EV_KEY, BTN_RIGHT);
 	input_set_capability(ptr, EV_REL, REL_WHEEL);
 	input_set_capability(ptr, EV_REL, REL_HWHEEL);
-	input_set_abs_params(ptr, ABS_X, 0, vnc.width - 1, 0, 0);
-	input_set_abs_params(ptr, ABS_Y, 0, vnc.height - 1, 0, 0);
+	/* a fixed range, whatever the screen's size */
+	input_set_abs_params(ptr, ABS_X, 0, VNC_ABS_MAX, 0, 0);
+	input_set_abs_params(ptr, ABS_Y, 0, VNC_ABS_MAX, 0, 0);
 	ret = input_register_device(ptr);
 	if (ret)
 		return ret;
@@ -471,6 +639,11 @@ static int vnc_probe(struct platform_device *pdev)
 				dev);
 	if (IS_ERR(vd))
 		return PTR_ERR(vd);
+	spin_lock_init(&vd->lock);
+	INIT_WORK(&vd->hotplug_work, vnc_hotplug_work);
+	INIT_DELAYED_WORK(&vd->restore_work, vnc_restore_work);
+	vd->cur_width = vd->pref_width = vnc.width;
+	vd->cur_height = vd->pref_height = vnc.height;
 	ret = vnc_display_init(vd);
 	if (ret)
 		return ret;

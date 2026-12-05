@@ -8,7 +8,9 @@
 # The UML console stays a root shell; "poweroff" there shuts down.
 #
 # VNC=PORT gives UML a display instead (vnc=, see arch/um/drivers/vnc_kern.c)
-# of VNCSIZE (default 1280x800), served on the Mac's localhost:PORT with
+# starting at VNCSIZE (default 1280x800; GNOME's display settings change
+# it, and clients that can ask for their window's size get it), served on
+# the Mac's localhost:PORT with
 # password VNCPASS (default gnome): the image then shows GDM's login screen
 # on it, and there is no RDP.  View it with the Mac's Screen Sharing:
 #   VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901

@@ -5,10 +5,12 @@
  * in the host program (os-Darwin/vnc_user.c).
  *
  * The host owns the screen: width x height pixels of XRGB8888, a stride of
- * width * 4 bytes.  The kernel copies what changed into it and reports the
- * rectangle with vnc_user_damage().  Keyboard and pointer input from VNC
- * clients comes back as struct vnc_event records on a pipe the kernel
- * reads from an IRQ.
+ * width * 4 bytes, in a buffer big enough for VNC_MAX_WIDTH x VNC_MAX_HEIGHT.
+ * The kernel copies what changed into it and reports the rectangle with
+ * vnc_user_damage(); when the display's mode changes it sets the new size
+ * with vnc_user_resize() first.  Keyboard and pointer input from VNC
+ * clients, and their requests for a screen size (their window's), come
+ * back as struct vnc_event records on a pipe the kernel reads from an IRQ.
  */
 #ifndef __UM_VNC_USER_H
 #define __UM_VNC_USER_H
@@ -25,6 +27,13 @@ struct vnc_event {
 /* code: x, value: y, value2: RFB button mask (1 left, 2 middle, 4 right,
  * 8/16 wheel up/down, 32/64 wheel left/right) */
 #define VNC_EV_POINTER	2
+/* a client asks for a screen of code x value pixels (its window's size) */
+#define VNC_EV_RESIZE	3
+
+#define VNC_MIN_WIDTH	320
+#define VNC_MIN_HEIGHT	200
+#define VNC_MAX_WIDTH	8192
+#define VNC_MAX_HEIGHT	8192
 
 /*
  * Listen on addr:port (addr NULL: 127.0.0.1) for VNC clients of a screen
@@ -37,6 +46,12 @@ extern int vnc_user_start(const char *addr, int port, int width, int height,
 			  const char *password, void **fb);
 /* the kernel changed this part of the screen */
 extern void vnc_user_damage(int x, int y, int w, int h);
+/*
+ * The screen is now width x height (a mode change): it starts black, and
+ * clients are told the new size (or, if they cannot take a change of size,
+ * disconnected).
+ */
+extern void vnc_user_resize(int width, int height);
 /* the display was switched off (1) or on (0): clients see black when off */
 extern void vnc_user_blank(int blank);
 

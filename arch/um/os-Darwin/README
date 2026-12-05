@@ -128,10 +128,17 @@ shows GDM's login screen on it:
 
 Display: CONFIG_UML_VNC, turned on with
   vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]
-gives UML a KMS device of one fixed mode (default 1280x800), a keyboard
-and a tablet (drivers/vnc_kern.c), and the host program serves the screen
-to VNC clients on ADDR:PORT (default 127.0.0.1; vnc_user.c here), such as
-the Mac's Screen Sharing.  Compositors render into dumb buffers in
+gives UML a KMS device, a keyboard and a tablet (drivers/vnc_kern.c), and
+the host program serves the screen to VNC clients on ADDR:PORT (default
+127.0.0.1; vnc_user.c here), such as the Mac's Screen Sharing.  The device
+offers the usual monitor modes up to 3840x2400 and prefers WIDTHxHEIGHT
+(default 1280x800), so the size can be changed in the guest (GNOME's
+display settings); clients follow with the DesktopSize or
+ExtendedDesktopSize pseudo-encoding (one that takes neither is
+disconnected, to reconnect at the new size).  A client that sends
+SetDesktopSize (its window was resized) makes that size the preferred
+mode and raises a hotplug event; the connector's "hotplug_mode_update"
+property (as on QEMU's virtual GPUs) has mutter switch to it.  Compositors render into dumb buffers in
 software (Mesa's kms_swrast) as on any simple display; each commit copies
 the damaged rectangles into the host's copy of the screen, which client
 threads send as Raw rectangles in the client's pixel format.  Input comes

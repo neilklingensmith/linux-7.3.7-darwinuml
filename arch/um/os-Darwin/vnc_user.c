@@ -14,6 +14,15 @@
  * Encoding: Raw only, in whatever true-colour pixel format the client
  * asks for.  Authentication: none, or VNC authentication (DES, from
  * CommonCrypto) when a password is set.
+ *
+ * Size: when the kernel changes the screen's size (vnc_user_resize()),
+ * clients are told with the DesktopSize or ExtendedDesktopSize
+ * pseudo-encoding, whichever they take; one that takes neither is
+ * disconnected, to reconnect at the new size.  A client's SetDesktopSize
+ * (its window was resized) goes to the kernel as a VNC_EV_RESIZE event:
+ * the guest's compositor may or may not switch to that size, so the reply
+ * waits for the change, or for RESIZE_TIMEOUT_MS, and gives the size the
+ * screen then has.
  */
 #include <stdarg.h>
 #include <stdbool.h>
@@ -21,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -39,6 +49,18 @@
 
 #define MAX_CLIENTS	8
 #define DESKTOP_NAME	"UML"
+#define RESIZE_TIMEOUT_MS	5000
+
+/* pseudo-encodings */
+#define ENC_DESKTOP_SIZE		(-223)
+#define ENC_EXTENDED_DESKTOP_SIZE	(-308)
+
+/* ExtendedDesktopSize reasons and results */
+#define EDS_SERVER	0	/* the server changed the size */
+#define EDS_CLIENT	1	/* reply to this client's request */
+#define EDS_OTHER	2	/* another client's request */
+#define EDS_OK		0
+#define EDS_INVALID	3
 
 struct pixfmt {
 	uint8_t bpp, depth, big_endian, true_colour;
@@ -58,8 +80,15 @@ struct rect {
 struct client {
 	int sock;
 	int wake[2];		/* damage -> this client's thread */
-	struct rect dirty;	/* changed since last sent (under lock) */
+	/* under lock */
+	struct rect dirty;	/* changed since last sent */
+	bool desktop_size;	/* takes DesktopSize */
+	bool ext_desktop_size;	/* takes ExtendedDesktopSize */
+	bool size_pending;	/* tell it the size */
+	int size_reason, size_status;	/* ExtendedDesktopSize's */
+	bool gone;		/* cannot follow a size change: disconnect */
 	/* the rest is the client thread's own */
+	uint64_t resize_deadline;	/* its SetDesktopSize waits until */
 	struct pixfmt pf;
 	bool want_update;	/* an update request is outstanding */
 	struct rect requested;
@@ -71,8 +100,9 @@ struct client {
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct client *clients[MAX_CLIENTS];
-static uint32_t *screen;
-static int width, height;
+static uint32_t *screen;	/* room for VNC_MAX_WIDTH x VNC_MAX_HEIGHT */
+static int width, height;	/* written under lock */
+static struct client *resizer;	/* whose SetDesktopSize waits (under lock) */
 static int listen_sock = -1;
 static int event_fd = -1;		/* write end of the event pipe */
 static unsigned char des_key[8];
@@ -274,10 +304,16 @@ static void key_event(struct client *c, int down, uint32_t keysym)
 
 static void pointer_event(struct client *c, int mask, int x, int y)
 {
-	if (x >= width)
-		x = width - 1;
-	if (y >= height)
-		y = height - 1;
+	int w, h;
+
+	pthread_mutex_lock(&lock);
+	w = width;
+	h = height;
+	pthread_mutex_unlock(&lock);
+	if (x >= w)
+		x = w - 1;
+	if (y >= h)
+		y = h - 1;
 	c->buttons = mask;
 	send_event(VNC_EV_POINTER, x, y, mask);
 }
@@ -320,10 +356,55 @@ void vnc_user_damage(int x, int y, int w, int h)
 
 void vnc_user_blank(int blank)
 {
+	int w, h;
+
 	if (!blank)
 		return;	/* the kernel redraws everything when it switches on */
-	memset(screen, 0, (size_t)width * height * 4);
-	vnc_user_damage(0, 0, width, height);
+	pthread_mutex_lock(&lock);
+	w = width;
+	h = height;
+	memset(screen, 0, (size_t)w * h * 4);
+	pthread_mutex_unlock(&lock);
+	vnc_user_damage(0, 0, w, h);
+}
+
+/* under lock: tell c the size (an ExtendedDesktopSize reason and result) */
+static void size_news(struct client *c, int reason, int status)
+{
+	c->size_pending = true;
+	c->size_reason = reason;
+	c->size_status = status;
+	wake(c);
+}
+
+void vnc_user_resize(int w, int h)
+{
+	int i;
+
+	if (w < VNC_MIN_WIDTH || h < VNC_MIN_HEIGHT || w > VNC_MAX_WIDTH ||
+	    h > VNC_MAX_HEIGHT)
+		return;
+	pthread_mutex_lock(&lock);
+	width = w;
+	height = h;
+	memset(screen, 0, (size_t)w * h * 4);
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		struct client *c = clients[i];
+
+		if (!c)
+			continue;
+		c->dirty = (struct rect){ 0, 0, w, h };
+		if (c->ext_desktop_size)
+			size_news(c, c == resizer ? EDS_CLIENT :
+				  resizer ? EDS_OTHER : EDS_SERVER, EDS_OK);
+		else if (c->desktop_size)
+			size_news(c, EDS_SERVER, EDS_OK);
+		else
+			c->gone = true;
+		wake(c);
+	}
+	resizer = NULL;
+	pthread_mutex_unlock(&lock);
 }
 
 static unsigned int scale(unsigned int v, unsigned int max)
@@ -331,16 +412,20 @@ static unsigned int scale(unsigned int v, unsigned int max)
 	return max == 255 ? v : (v * max + 127) / 255;
 }
 
-/* convert a rectangle of the screen to the client's pixel format */
+/*
+ * Convert a rectangle of the screen (stride pixels a row) to the client's
+ * pixel format.  The kernel may resize the screen meanwhile: the buffer
+ * stays big enough, and clients get the new size and contents next.
+ */
 static unsigned char *encode_raw(struct client *c, const struct rect *r,
-				 unsigned char *out)
+				 int stride, unsigned char *out)
 {
 	const struct pixfmt *pf = &c->pf;
 	int bytes = pf->bpp / 8;
 	int x, y;
 
 	for (y = r->y1; y < r->y2; y++) {
-		const uint32_t *row = screen + (size_t)y * width;
+		const uint32_t *row = screen + (size_t)y * stride;
 
 		if (!memcmp(pf, &native_pf, sizeof(*pf))) {
 			memcpy(out, row + r->x1, (r->x2 - r->x1) * 4);
@@ -382,27 +467,69 @@ static unsigned char *encode_raw(struct client *c, const struct rect *r,
 	return out;
 }
 
-/* send what changed in the requested area, if anything did */
+/* the screen's size, as a DesktopSize or ExtendedDesktopSize rectangle */
+static unsigned char *put_size(struct client *c, unsigned char *p, int w,
+			       int h, int reason, int status)
+{
+	if (!c->ext_desktop_size) {
+		put16(p, 0);
+		put16(p + 2, 0);
+		put16(p + 4, w);
+		put16(p + 6, h);
+		put32(p + 8, (uint32_t)ENC_DESKTOP_SIZE);
+		return p + 12;
+	}
+	put16(p, reason);
+	put16(p + 2, status);
+	put16(p + 4, w);
+	put16(p + 6, h);
+	put32(p + 8, (uint32_t)ENC_EXTENDED_DESKTOP_SIZE);
+	p[12] = 1;		/* one screen */
+	p[13] = p[14] = p[15] = 0;
+	put32(p + 16, 0);	/* its id */
+	put16(p + 20, 0);	/* x, y */
+	put16(p + 22, 0);
+	put16(p + 24, w);
+	put16(p + 26, h);
+	put32(p + 28, 0);	/* flags */
+	return p + 32;
+}
+
+/* send the size if it is news, and what changed in the requested area */
 static int send_update(struct client *c)
 {
 	struct rect r;
 	size_t size;
 	unsigned char *p;
+	bool size_pending;
+	int w, h, reason, status, n;
 
 	pthread_mutex_lock(&lock);
+	if (c->gone) {
+		pthread_mutex_unlock(&lock);
+		return -1;
+	}
+	w = width;
+	h = height;
+	size_pending = c->size_pending;
+	reason = c->size_reason;
+	status = c->size_status;
+	c->size_pending = false;
+	if (size_pending)	/* the client will want all of the new size */
+		c->requested = (struct rect){ 0, 0, w, h };
+	rect_clip(&c->requested, &(struct rect){ 0, 0, w, h });
 	r = c->dirty;
 	rect_clip(&r, &c->requested);
-	if (rect_empty(&r)) {
-		pthread_mutex_unlock(&lock);
-		return 0;
-	}
 	/* what is outside the requested area stays dirty for later */
 	if (r.x1 == c->dirty.x1 && r.y1 == c->dirty.y1 &&
 	    r.x2 == c->dirty.x2 && r.y2 == c->dirty.y2)
 		c->dirty = (struct rect){ 0, 0, 0, 0 };
 	pthread_mutex_unlock(&lock);
+	if (rect_empty(&r) && !size_pending)
+		return 0;
 
-	size = 4 + 12 + (size_t)(r.x2 - r.x1) * (r.y2 - r.y1) * (c->pf.bpp / 8);
+	size = 4 + 32 + 12 +
+		(size_t)(r.x2 - r.x1) * (r.y2 - r.y1) * (c->pf.bpp / 8);
 	if (size > c->out_size) {
 		free(c->out);
 		c->out = malloc(size);
@@ -413,18 +540,47 @@ static int send_update(struct client *c)
 	p = c->out;
 	p[0] = 0;	/* FramebufferUpdate */
 	p[1] = 0;
-	put16(p + 2, 1);
-	put16(p + 4, r.x1);
-	put16(p + 6, r.y1);
-	put16(p + 8, r.x2 - r.x1);
-	put16(p + 10, r.y2 - r.y1);
-	put32(p + 12, 0);	/* Raw */
-	p = encode_raw(c, &r, p + 16);
+	n = 0;
+	p += 4;
+	if (size_pending) {
+		p = put_size(c, p, w, h, reason, status);
+		n++;
+	}
+	if (!rect_empty(&r)) {
+		put16(p, r.x1);
+		put16(p + 2, r.y1);
+		put16(p + 4, r.x2 - r.x1);
+		put16(p + 6, r.y2 - r.y1);
+		put32(p + 8, 0);	/* Raw */
+		p = encode_raw(c, &r, w, p + 12);
+		n++;
+	}
+	put16(c->out + 2, n);
 	c->want_update = false;
 	return write_full(c->sock, c->out, p - c->out);
 }
 
 /* ---- protocol ---- */
+
+static uint64_t now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* its SetDesktopSize was not followed in time: reply with the size as is */
+static void resize_timeout(struct client *c)
+{
+	c->resize_deadline = 0;
+	pthread_mutex_lock(&lock);
+	if (resizer == c) {
+		resizer = NULL;
+		size_news(c, EDS_CLIENT, EDS_OK);
+	}
+	pthread_mutex_unlock(&lock);
+}
 
 static bool pixfmt_ok(const struct pixfmt *pf)
 {
@@ -461,12 +617,32 @@ static int handle_message(struct client *c)
 	case 2: {	/* SetEncodings: we send Raw, which all clients take */
 		unsigned int n;
 		unsigned char e[4];
+		bool ds = false, eds = false;
+		char list[256];
+		int len = 0;
 
 		if (read_full(c->sock, b + 1, 3))
 			return -1;
-		for (n = get16(b + 2); n; n--)
+		for (n = get16(b + 2); n; n--) {
+			int32_t enc;
+
 			if (read_full(c->sock, e, 4))
 				return -1;
+			enc = (int32_t)get32(e);
+			ds |= enc == ENC_DESKTOP_SIZE;
+			eds |= enc == ENC_EXTENDED_DESKTOP_SIZE;
+			if (len < (int)sizeof(list) - 16)
+				len += snprintf(list + len, sizeof(list) - len,
+						" %d", enc);
+		}
+		note("client encodings:%s\n", len ? list : " none");
+		pthread_mutex_lock(&lock);
+		c->desktop_size = ds;
+		/* the first time: confirm we take SetDesktopSize */
+		if (eds && !c->ext_desktop_size)
+			size_news(c, EDS_SERVER, EDS_OK);
+		c->ext_desktop_size = eds;
+		pthread_mutex_unlock(&lock);
 		return 0;
 	}
 	case 3: {	/* FramebufferUpdateRequest */
@@ -478,14 +654,13 @@ static int handle_message(struct client *c)
 		r.y1 = get16(b + 4);
 		r.x2 = r.x1 + get16(b + 6);
 		r.y2 = r.y1 + get16(b + 8);
+		pthread_mutex_lock(&lock);
 		rect_clip(&r, &(struct rect){ 0, 0, width, height });
 		c->requested = r;
 		c->want_update = true;
-		if (!b[1]) {	/* not incremental: send it all */
-			pthread_mutex_lock(&lock);
+		if (!b[1])	/* not incremental: send it all */
 			rect_union(&c->dirty, &r);
-			pthread_mutex_unlock(&lock);
-		}
+		pthread_mutex_unlock(&lock);
 		return 0;
 	}
 	case 4:		/* KeyEvent */
@@ -513,6 +688,35 @@ static int handle_message(struct client *c)
 			if (read_full(c->sock, skip, n))
 				return -1;
 			len -= n;
+		}
+		return 0;
+	}
+	case 251: {	/* SetDesktopSize */
+		unsigned char screen_rec[16];
+		int w, h, n, status = EDS_OK;
+		bool now = false;
+
+		if (read_full(c->sock, b + 1, 7))
+			return -1;
+		w = get16(b + 2);
+		h = get16(b + 4);
+		for (n = b[6]; n; n--)	/* the layout: one screen here */
+			if (read_full(c->sock, screen_rec, 16))
+				return -1;
+		if (w < VNC_MIN_WIDTH || h < VNC_MIN_HEIGHT ||
+		    w > VNC_MAX_WIDTH || h > VNC_MAX_HEIGHT || !b[6])
+			status = EDS_INVALID;
+		pthread_mutex_lock(&lock);
+		if (status != EDS_OK || (w == width && h == height)) {
+			size_news(c, EDS_CLIENT, status);
+			now = true;
+		} else {
+			resizer = c;
+		}
+		pthread_mutex_unlock(&lock);
+		if (!now) {
+			c->resize_deadline = now_ms() + RESIZE_TIMEOUT_MS;
+			send_event(VNC_EV_RESIZE, w, h, 0);
 		}
 		return 0;
 	}
@@ -580,8 +784,10 @@ static int handshake(struct client *c)
 	if (read_full(c->sock, b, 1))	/* ClientInit: shared flag */
 		return -1;
 	/* ServerInit */
+	pthread_mutex_lock(&lock);
 	put16(b, width);
 	put16(b + 2, height);
+	pthread_mutex_unlock(&lock);
 	b[4] = native_pf.bpp;
 	b[5] = native_pf.depth;
 	b[6] = native_pf.big_endian;
@@ -611,8 +817,17 @@ static void *client_thread(void *arg)
 			{ .fd = c->sock, .events = POLLIN },
 			{ .fd = c->wake[0], .events = POLLIN },
 		};
+		int timeout = -1;
 
-		if (poll(p, 2, -1) < 0) {
+		if (c->resize_deadline) {
+			uint64_t t = now_ms();
+
+			if (t >= c->resize_deadline)
+				resize_timeout(c);
+			else
+				timeout = c->resize_deadline - t;
+		}
+		if (poll(p, 2, timeout) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
@@ -634,6 +849,8 @@ out:
 	for (i = 0; i < MAX_CLIENTS; i++)
 		if (clients[i] == c)
 			clients[i] = NULL;
+	if (resizer == c)
+		resizer = NULL;
 	pthread_mutex_unlock(&lock);
 	close(c->sock);
 	close(c->wake[0]);
@@ -710,8 +927,8 @@ int vnc_user_start(const char *addr, int port, int w, int h,
 	sigset_t all, old;
 	pthread_t t;
 
-	if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || port <= 0 ||
-	    port > 65535)
+	if (w < VNC_MIN_WIDTH || h < VNC_MIN_HEIGHT || w > VNC_MAX_WIDTH ||
+	    h > VNC_MAX_HEIGHT || port <= 0 || port > 65535)
 		return -EINVAL;
 	sin.sin_port = htons(port);
 	if (!addr || !strcmp(addr, "localhost"))
@@ -729,8 +946,9 @@ int vnc_user_start(const char *addr, int port, int w, int h,
 
 	width = w;
 	height = h;
-	screen = mmap(NULL, (size_t)w * h * 4, PROT_READ | PROT_WRITE,
-		      MAP_PRIVATE | MAP_ANON, -1, 0);
+	/* the largest screen: pages are only used as far as it reaches */
+	screen = mmap(NULL, (size_t)VNC_MAX_WIDTH * VNC_MAX_HEIGHT * 4,
+		      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (screen == MAP_FAILED)
 		return -ENOMEM;
 

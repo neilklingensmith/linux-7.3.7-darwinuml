@@ -118,6 +118,12 @@ int os_send_ipi(int cpu, int vector)
 	return -um_darwin_to_linux_errno(pthread_kill(t, IPI_SIGNAL));
 }
 
+/* for the watchdog (signal.c) */
+unsigned int os_ipi_pending(int cpu)
+{
+	return __atomic_load_n(&ipi_pending[cpu], __ATOMIC_SEQ_CST);
+}
+
 /* Run this CPU's pending IPIs; interrupts are off (signals_enabled 0) */
 void os_run_ipis(void)
 {

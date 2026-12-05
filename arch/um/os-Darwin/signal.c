@@ -342,11 +342,32 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
  */
 static void *timer_watchdog(void *unused)
 {
-	unsigned long stalls = 0;
+	static unsigned int ipi_seen[CONFIG_NR_CPUS];
+	unsigned long stalls = 0, ipi_stalls = 0;
 	int cpu;
 
 	for (;;) {
 		sleep(1);
+		/*
+		 * An IPI pending for a second (os_send_ipi() signals only
+		 * when the word was empty): report the CPU's signal state and
+		 * signal it again.
+		 */
+		for (cpu = 0; cpu < CONFIG_NR_CPUS; cpu++) {
+			unsigned int ipi = os_ipi_pending(cpu);
+
+			if (ipi && ipi_seen[cpu] && cpu_pthreads[cpu]) {
+				if (ipi_stalls++ < 20)
+					fprintf(stderr, "uml: CPU %d IPIs 0x%x "
+						"pending for a second (signals "
+						"enabled %d pending 0x%x): "
+						"signalling it again\n", cpu, ipi,
+						um_cpu_signals[cpu].enabled,
+						um_cpu_signals[cpu].pending);
+				pthread_kill(cpu_pthreads[cpu], IPI_SIGNAL);
+			}
+			ipi_seen[cpu] = ipi;
+		}
 		for (cpu = 0; cpu < CONFIG_NR_CPUS; cpu++) {
 			long long now = os_nsecs(), last = alrm_last_ns[cpu];
 			long long sent = alrm_sent_ns[cpu];
@@ -400,8 +421,12 @@ void set_handler(int sig)
 	sigaddset(&action.sa_mask, SIGWINCH);
 	sigaddset(&action.sa_mask, SIGALRM);
 	sigaddset(&action.sa_mask, IPI_SIGNAL);
-	if (using_seccomp)
-		sigaddset(&action.sa_mask, SIGCHLD);
+	/*
+	 * And SIGCHLD (which Linux's UML blocks only with seccomp): its
+	 * handler, like the others, updates signals_pending, which is not
+	 * atomic.
+	 */
+	sigaddset(&action.sa_mask, SIGCHLD);
 
 	if (sig == SIGSEGV)
 		flags |= SA_NODEFER;

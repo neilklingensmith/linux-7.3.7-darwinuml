@@ -70,8 +70,10 @@ void wait_stub_done_seccomp(struct mm_id *mm_idp, int running, int wait_sigsys);
 #define IPI_SIGNAL	SIGUSR2	/* macOS has no realtime signals */
 #if IS_ENABLED(CONFIG_SMP)
 void os_run_ipis(void);
+unsigned int os_ipi_pending(int cpu);
 #else
 static inline void os_run_ipis(void) { }
+static inline unsigned int os_ipi_pending(int cpu) { return 0; }
 #endif
 
 #endif /* __UM_OS_LINUX_INTERNAL_H */

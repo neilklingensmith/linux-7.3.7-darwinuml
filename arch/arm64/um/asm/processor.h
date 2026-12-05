@@ -25,8 +25,14 @@ static inline void arch_copy_thread(struct arch_thread *from,
 #define current_sp() ({ void *sp; __asm__("mov %0, sp" : "=r" (sp)); sp; })
 #define current_bp() ({ unsigned long fp; __asm__("mov %0, x29" : "=r" (fp)); fp; })
 
-#define KSTK_EIP(tsk) KSTK_REG(tsk, HOST_PC)
-#define KSTK_ESP(tsk) KSTK_REG(tsk, HOST_SP)
+/*
+ * The task's user registers, as on arm64 (not its kernel switch_buf, as on
+ * x86 UML): seccomp's SIGSYS reports KSTK_EIP as si_call_addr, and
+ * Chromium's sandbox (Firefox's too) kills the process unless that equals
+ * the PC in the signal frame.
+ */
+#define KSTK_EIP(tsk) ((unsigned long)PT_REGS_IP(task_pt_regs(tsk)))
+#define KSTK_ESP(tsk) ((unsigned long)PT_REGS_SP(task_pt_regs(tsk)))
 #define KSTK_EBP(tsk) KSTK_REG(tsk, HOST_FP)
 
 #define ARCH_IS_STACKGROW(address) \

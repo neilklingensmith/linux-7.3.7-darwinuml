@@ -397,25 +397,44 @@ static int stub_set_tls(struct um_stub *s, unsigned long tls)
  * timer interrupt or an IPI, i.e. in signal context while this CPU's
  * thread waits in stub_run(); only a non-blocking message send is done here.
  */
-void um_stub_alarm(int pid)
+static void stub_wake(struct um_stub *s)
 {
-	struct um_stub *s = this_waiting;
 	mach_msg_header_t m;
-
-	if (!s || s->pid != pid)
-		return;
 
 	memset(&m, 0, sizeof(m));
 	m.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
 	m.msgh_remote_port = s->port;
 	m.msgh_id = UM_WAKE_ID;
 	m.msgh_size = sizeof(m);
+	/* a full queue already holds wake-ups */
 	mach_msg(&m, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(m), 0,
 		 MACH_PORT_NULL, 0, MACH_PORT_NULL);
 }
 
+void um_stub_alarm(int pid)
+{
+	struct um_stub *s = this_waiting;
+
+	if (s && s->pid == pid)
+		stub_wake(s);
+}
+
+/*
+ * Kernel side, from another CPU: stop the process in its stub, for a TLB
+ * shootdown (um_tlb_flush_running()).  The CPU running it takes this as a
+ * preemption, or (wake-ups before a run are dropped) sees mm_id->sync_req
+ * changed before it resumes the process.
+ */
+void os_stub_kick(struct mm_id *mm_id)
+{
+	struct um_stub *s = mm_id->host;
+
+	if (s)
+		stub_wake(s);
+}
+
 enum { EV_DEAD, EV_SYSCALL, EV_FAULT, EV_SIGNAL, EV_PREEMPT, EV_SET_TLS,
-       EV_EMULATED };
+       EV_EMULATED, EV_RESYNC };
 
 struct stub_event {
 	int sig, si_code;
@@ -630,7 +649,8 @@ static int stub_dead(struct um_stub *s, const char *what, int ret)
  * preempted.  On entry and on return the stub is parked.
  */
 static int stub_run(struct um_stub *s, struct uml_pt_regs *regs,
-		    struct stub_event *ev)
+		    struct stub_event *ev, unsigned int *sync_req,
+		    unsigned int synced)
 {
 	arm_thread_state64_t st;
 	int ret;
@@ -641,6 +661,9 @@ again:
 		;
 	if (ret != RECV_TIMEOUT)
 		return stub_dead(s, "message while parked", ret);
+	/* page tables changed since the sync (um_tlb_flush_running()) */
+	if (__atomic_load_n(sync_req, __ATOMIC_SEQ_CST) != synced)
+		return EV_RESYNC;
 
 	if (regs->gp[HOST_TLS] != s->tls &&
 	    stub_set_tls(s, regs->gp[HOST_TLS]))
@@ -1030,6 +1053,9 @@ int start_userspace(struct mm_id *mm_id)
 
 	mm_id->host = NULL;
 	mm_id->pid = -1;
+	/* a new mm is a copy of its parent's (dup_mm()), which may be running */
+	mm_id->running = 0;
+	mm_id->sync_req = 0;
 
 	s = calloc(1, sizeof(*s));
 	if (!s)
@@ -1091,10 +1117,14 @@ out_kill:
 /* UML_TRACE_SYSCALLS=1 in the host environment: log every system call */
 static int trace_syscalls = -1;
 
+/* per CPU: generations of mm_id->running */
+static unsigned long run_seq[CONFIG_NR_CPUS];
+
 void userspace(struct uml_pt_regs *regs)
 {
 	struct stub_event ev;
-	int ret;
+	unsigned int synced;
+	int ret, cpu;
 
 	if (trace_syscalls < 0)
 		trace_syscalls = getenv("UML_TRACE_SYSCALLS") != NULL;
@@ -1111,9 +1141,22 @@ void userspace(struct uml_pt_regs *regs)
 		 */
 		enter_turnstile(mm_id);
 
+		/*
+		 * Sync, then announce that the process runs, for TLB shootdowns
+		 * from other CPUs (um_tlb_flush_running()): from then on until
+		 * the stub is parked again, this takes no lock (a CPU changing
+		 * page tables waits for it, with their locks held).  stub_run()
+		 * checks sync_req again before it resumes the process.
+		 */
+		synced = __atomic_load_n(&mm_id->sync_req, __ATOMIC_SEQ_CST);
 		current_mm_sync();
+		cpu = um_this_cpu();
+		__atomic_store_n(&mm_id->running,
+				 (++run_seq[cpu] << 8) | (cpu + 1),
+				 __ATOMIC_SEQ_CST);
 
 		if (mm_id->pid < 0 || !mm_id->host) {
+			__atomic_store_n(&mm_id->running, 0, __ATOMIC_SEQ_CST);
 			exit_turnstile(mm_id);
 			fatal_sigsegv();
 		}
@@ -1122,12 +1165,15 @@ void userspace(struct uml_pt_regs *regs)
 
 			printk(UM_KERN_ERR "%s: cannot map 0x%lx into stub %d: %d\n",
 			       __func__, s->map_err_addr, s->pid, s->map_err);
+			__atomic_store_n(&mm_id->running, 0, __ATOMIC_SEQ_CST);
 			exit_turnstile(mm_id);
 			fatal_sigsegv();
 		}
 
-		ret = stub_run(mm_id->host, regs, &ev);
+		ret = stub_run(mm_id->host, regs, &ev, &mm_id->sync_req,
+			       synced);
 
+		__atomic_store_n(&mm_id->running, 0, __ATOMIC_SEQ_CST);
 		exit_turnstile(mm_id);
 
 		regs->is_user = 1;
@@ -1161,6 +1207,7 @@ void userspace(struct uml_pt_regs *regs)
 			break;
 		}
 		case EV_PREEMPT:
+		case EV_RESYNC:
 			break;
 		default:
 			printk(UM_KERN_ERR "%s: stub %d died\n", __func__,

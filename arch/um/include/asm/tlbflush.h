@@ -35,16 +35,24 @@ extern int um_tlb_sync(struct mm_struct *mm);
 extern void flush_tlb_all(void);
 extern void flush_tlb_mm(struct mm_struct *mm);
 
+#if defined(CONFIG_SMP) && defined(CONFIG_UML_HOST_DARWIN)
+extern void um_tlb_flush_running(struct mm_struct *mm);
+#else
+static inline void um_tlb_flush_running(struct mm_struct *mm) { }
+#endif
+
 static inline void flush_tlb_page(struct vm_area_struct *vma,
 				  unsigned long address)
 {
 	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
+	um_tlb_flush_running(vma->vm_mm);
 }
 
 static inline void flush_tlb_range(struct vm_area_struct *vma,
 				   unsigned long start, unsigned long end)
 {
 	um_tlb_mark_sync(vma->vm_mm, start, end);
+	um_tlb_flush_running(vma->vm_mm);
 }
 
 static inline void flush_tlb_kernel_range(unsigned long start,

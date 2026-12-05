@@ -288,4 +288,47 @@ void flush_tlb_mm(struct mm_struct *mm)
 
 	for_each_vma(vmi, vma)
 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
+	um_tlb_flush_running(mm);
 }
+
+#if defined(CONFIG_SMP) && defined(CONFIG_UML_HOST_DARWIN)
+/*
+ * A TLB shootdown.  Page table changes reach the host's mappings lazily:
+ * a process syncs them (um_tlb_sync()) before it runs in its stub.  Under
+ * SMP the process may be running in its stub on another CPU, with host
+ * mappings of pages the caller is about to free or reuse; so, as hardware
+ * waits for other CPUs to drop their TLB entries, wait for that CPU to
+ * stop the process (it syncs before running it again).
+ *
+ * The caller has marked the change (um_tlb_mark_sync()).  The runner
+ * (userspace() in os-Darwin/skas/process.c) reads sync_req, syncs, sets
+ * mm_id->running, and once its stub is parked and stale wake-ups drained,
+ * checks sync_req again before resuming the process.  With full barriers
+ * on both sides, either it sees this sync_req, or this sees it running
+ * and kicks it.  While running is set, the runner takes no lock: the
+ * caller may hold page table locks, which the sync takes.
+ */
+void um_tlb_flush_running(struct mm_struct *mm)
+{
+	struct mm_id *id = &mm->context.id;
+	unsigned long running;
+
+	if (mm == &init_mm || !id->host)
+		return;
+
+	__atomic_add_fetch(&id->sync_req, 1, __ATOMIC_SEQ_CST);
+	running = __atomic_load_n(&id->running, __ATOMIC_SEQ_CST);
+	if (!running)
+		return;
+	/*
+	 * In an interrupt on the CPU that runs it: that CPU cannot stop the
+	 * process until we return.  Not expected to happen.
+	 */
+	if (WARN_ON_ONCE((running & 0xff) == raw_smp_processor_id() + 1))
+		return;
+
+	os_stub_kick(id);
+	while (READ_ONCE(id->running) == running)
+		cpu_relax();
+}
+#endif

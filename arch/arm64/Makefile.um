@@ -6,10 +6,14 @@
 #
 # -ffixed-x18: x18 is reserved by the Darwin ABI and may be clobbered by XNU.
 # -mgeneral-regs-only: the kernel's thread switch does not save FP/SIMD state.
+# -march=armv8.1-a: LSE atomics (every Apple CPU has them).  The fully
+# ordered atomics are __ATOMIC_SEQ_CST builtins; as LL/SC loops (ldaxr/stlxr)
+# those are not full barriers in the kernel's sense under SMP, as the LSE
+# forms (ldaddal, casal, swpal) are.
 
 START := 0x0
 
-KBUILD_CFLAGS += -fPIC -ffixed-x18 -mgeneral-regs-only -fno-builtin -mno-outline-atomics \
+KBUILD_CFLAGS += -fPIC -ffixed-x18 -mgeneral-regs-only -fno-builtin -mno-outline-atomics -march=armv8.1-a \
 		 -fno-asynchronous-unwind-tables -fno-unwind-tables
 KBUILD_AFLAGS += -fPIC
 KBUILD_CPPFLAGS += -D__aarch64__

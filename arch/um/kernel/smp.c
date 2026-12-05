@@ -144,7 +144,9 @@ void uml_start_secondary(void *opaque)
 	set_sigstack(&cpu_irqstacks[cpu], THREAD_SIZE);
 
 	set_cpu_present(cpu, true);
-	os_futex_wait(&cpu_states[cpu], UML_CPU_PAUSED);
+	/* the wait may end early (a spurious wakeup, as on macOS) */
+	while (READ_ONCE(cpu_states[cpu]) == UML_CPU_PAUSED)
+		os_futex_wait(&cpu_states[cpu], UML_CPU_PAUSED);
 
 	smp_rmb(); /* paired with smp_wmb() in __cpu_up() */
 

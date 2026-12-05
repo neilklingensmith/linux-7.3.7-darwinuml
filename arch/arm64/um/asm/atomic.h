@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * Atomics for UML on arm64, from the compiler's __atomic builtins (inline
- * LL/SC or LSE code; vmlinux is built with -mno-outline-atomics).
+ * LSE code: vmlinux is built with -march=armv8.1-a -mno-outline-atomics).
  * Only the fully ordered and relaxed forms are provided; the generic
  * fallbacks build the rest.
  */

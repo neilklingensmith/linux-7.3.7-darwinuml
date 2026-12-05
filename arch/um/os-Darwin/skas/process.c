@@ -53,6 +53,7 @@
 #include <errno.h>
 #include <string.h>
 #include <signal.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <limits.h>
 #include <spawn.h>
@@ -69,6 +70,7 @@
 #include <os.h>
 #include <registers.h>
 #include <skas.h>
+#include <smp.h>
 #include <mm_id.h>
 #include <longjmp.h>
 #include <sysdep/ptrace.h>
@@ -99,20 +101,6 @@ int is_skas_winch(int pid, int fd, void *data)
 #define STUB_PARK		(STUB_CODE + 0x10)
 #define STUB_TLS_TRAMP		STUB_DATA
 #define STUB_TLS_TRAMP_END	(STUB_TLS_TRAMP + 3 * 4)
-
-static const uint32_t stub_code[] = {
-	/* STUB_SIGRETURN: mov x8, #__NR_rt_sigreturn; "svc" */
-	[0] = 0xd2800008u | (139 << 5), UM_BRK(UM_BRK_SYSCALL),
-	/* STUB_PARK */
-	[4] = UM_BRK(UM_BRK_PARK),
-};
-
-static const uint32_t stub_tls_tramp[] = {
-	0xd2800043u,			/* mov x3, #2 */
-	0xd2b00010u,			/* mov x16, #0x80000000 */
-	0xd4001001u,			/* svc #0x80: thread_set_tsd_base(x0) */
-	UM_BRK(UM_BRK_TLS_DONE),
-};
 
 #define UM_EXC_MASK (EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION | \
 		     EXC_MASK_ARITHMETIC | EXC_MASK_BREAKPOINT)
@@ -147,22 +135,54 @@ struct exc_reply {
 
 #define EXC_REQUEST_ID 2407	/* mach_exc subsystem: raise_state_identity */
 
-static union {
-	mach_msg_header_t head;
-	struct exc_request exc;
-	mach_dead_name_notification_t dead;
-	char buf[sizeof(struct exc_request) + 64];
-} rcv;
+/*
+ * Per CPU: each CPU waits on the port of the stub it runs (the mm's
+ * turnstile keeps other CPUs off that stub).  Indexed by um_this_cpu() at
+ * every use, never __thread (see there).
+ */
+static struct skas_cpu {
+	union {
+		mach_msg_header_t head;
+		struct exc_request exc;
+		mach_dead_name_notification_t dead;
+		char buf[sizeof(struct exc_request) + 64];
+	} rcv;
 
-/* what the last exception said */
-static struct {
-	exception_type_t type;
-	int64_t code[2];
-	arm_thread_state64_t state;
-} last;
+	/* what the last exception said */
+	struct {
+		exception_type_t type;
+		int64_t code[2];
+		arm_thread_state64_t state;
+	} last;
 
+	/* the stub this CPU waits for in stub_run(), for um_stub_alarm() */
+	struct um_stub *volatile waiting_stub;
+} skas_cpu[CONFIG_NR_CPUS];
+
+#define this_rcv	(skas_cpu[um_this_cpu()].rcv)
+#define this_last	(skas_cpu[um_this_cpu()].last)
+#define this_waiting	(skas_cpu[um_this_cpu()].waiting_stub)
+
+/*
+ * All stubs, for um_stub_kill(); stubs_lock (a host mutex) is taken with
+ * interrupts off, so that no interrupt handler on this CPU can find it held.
+ */
 static struct um_stub *stubs;
-static struct um_stub *volatile waiting_stub;
+static pthread_mutex_t stubs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int stubs_lock_irqsave(void)
+{
+	int flags = um_set_signals(0);
+
+	pthread_mutex_lock(&stubs_lock);
+	return flags;
+}
+
+static void stubs_unlock_irqrestore(int flags)
+{
+	pthread_mutex_unlock(&stubs_lock);
+	um_set_signals(flags);
+}
 
 enum { RECV_TIMEOUT, RECV_EXC, RECV_WAKE, RECV_DEAD };
 
@@ -172,9 +192,9 @@ static int stub_recv(struct um_stub *s, int timeout_ms)
 	kern_return_t kr;
 
 	for (;;) {
-		kr = mach_msg(&rcv.head,
+		kr = mach_msg(&this_rcv.head,
 			      MACH_RCV_MSG | (timeout_ms >= 0 ? MACH_RCV_TIMEOUT : 0),
-			      0, sizeof(rcv), s->port,
+			      0, sizeof(this_rcv), s->port,
 			      timeout_ms >= 0 ? timeout_ms : MACH_MSG_TIMEOUT_NONE,
 			      MACH_PORT_NULL);
 		if (kr == MACH_RCV_TIMED_OUT)
@@ -187,31 +207,31 @@ static int stub_recv(struct um_stub *s, int timeout_ms)
 			return RECV_DEAD;
 		}
 
-		switch (rcv.head.msgh_id) {
+		switch (this_rcv.head.msgh_id) {
 		case EXC_REQUEST_ID:
 			if (s->task == MACH_PORT_NULL) {
-				s->task = rcv.exc.task.name;
-				s->thread = rcv.exc.thread.name;
+				s->task = this_rcv.exc.task.name;
+				s->thread = this_rcv.exc.thread.name;
 			} else {
 				mach_port_deallocate(mach_task_self(),
-						     rcv.exc.task.name);
+						     this_rcv.exc.task.name);
 				mach_port_deallocate(mach_task_self(),
-						     rcv.exc.thread.name);
+						     this_rcv.exc.thread.name);
 			}
-			s->reply = rcv.head.msgh_remote_port;
-			last.type = rcv.exc.exception;
-			last.code[0] = rcv.exc.code[0];
-			last.code[1] = rcv.exc.code[1];
-			memcpy(&last.state, rcv.exc.state, sizeof(last.state));
+			s->reply = this_rcv.head.msgh_remote_port;
+			this_last.type = this_rcv.exc.exception;
+			this_last.code[0] = this_rcv.exc.code[0];
+			this_last.code[1] = this_rcv.exc.code[1];
+			memcpy(&this_last.state, this_rcv.exc.state, sizeof(this_last.state));
 			return RECV_EXC;
 		case UM_WAKE_ID:
 			return RECV_WAKE;
 		case MACH_NOTIFY_DEAD_NAME:
 			mach_port_deallocate(mach_task_self(),
-					     rcv.dead.not_port);
+					     this_rcv.dead.not_port);
 			return RECV_DEAD;
 		default:
-			mach_msg_destroy(&rcv.head);
+			mach_msg_destroy(&this_rcv.head);
 			break;
 		}
 	}
@@ -357,10 +377,12 @@ static int stub_set_tls(struct um_stub *s, unsigned long tls)
 	st.__x[0] = tls;
 	if (stub_reply(s, &st) || stub_recv_exc(s, -1) != RECV_EXC)
 		return -EINVAL;
-	if (last.type != EXC_BREAKPOINT || last.state.__pc != STUB_TLS_TRAMP_END) {
+	if (this_last.type != EXC_BREAKPOINT ||
+	    this_last.state.__pc != STUB_TLS_TRAMP_END) {
 		printk(UM_KERN_ERR "stub %d: TLS trampoline: exception %d "
-		       "(0x%llx) at 0x%llx\n", s->pid, last.type,
-		       (unsigned long long) last.code[0], last.state.__pc);
+		       "(0x%llx) at 0x%llx\n", s->pid, this_last.type,
+		       (unsigned long long) this_last.code[0],
+		       this_last.state.__pc);
 		return -EINVAL;
 	}
 
@@ -372,12 +394,12 @@ static int stub_set_tls(struct um_stub *s, unsigned long tls)
 
 /*
  * Kernel side: preempt the process running in a stub.  Called from the
- * timer interrupt, i.e. in signal context while the kernel waits in
- * stub_run(); only a non-blocking message send is done here.
+ * timer interrupt or an IPI, i.e. in signal context while this CPU's
+ * thread waits in stub_run(); only a non-blocking message send is done here.
  */
 void um_stub_alarm(int pid)
 {
-	struct um_stub *s = waiting_stub;
+	struct um_stub *s = this_waiting;
 	mach_msg_header_t m;
 
 	if (!s || s->pid != pid)
@@ -478,7 +500,7 @@ static int stub_preempt(struct um_stub *s, struct uml_pt_regs *regs)
 	 * when we looked above) comes first, with the state from before the
 	 * park: handle it as usual.  The reply to it sets the whole state.
 	 */
-	if (last.state.__pc != STUB_PARK)
+	if (this_last.state.__pc != STUB_PARK)
 		return RECV_EXC;
 	return RECV_WAKE;
 }
@@ -523,7 +545,7 @@ static int stub_exception(struct um_stub *s, struct uml_pt_regs *regs,
 		return EV_DEAD;
 	ec = es.__esr >> 26;
 
-	switch (last.type) {
+	switch (this_last.type) {
 	case EXC_BREAKPOINT:
 		if (ec != 0x3c)		/* not a brk: single step, watchpoint */
 			break;
@@ -544,8 +566,8 @@ static int stub_exception(struct um_stub *s, struct uml_pt_regs *regs,
 		}
 		break;
 	case EXC_BAD_ACCESS:
-		if (last.code[0] == EXC_ARM_DA_ALIGN ||
-		    last.code[0] == EXC_ARM_SP_ALIGN) {
+		if (this_last.code[0] == EXC_ARM_DA_ALIGN ||
+		    this_last.code[0] == EXC_ARM_SP_ALIGN) {
 			ev->sig = L_SIGBUS;
 			ev->si_code = L_BUS_ADRALN;
 			ev->fi.addr = es.__far;
@@ -599,7 +621,7 @@ static int stub_dead(struct um_stub *s, const char *what, int ret)
 	p = waitpid(s->pid, &status, WNOHANG);
 	printk(UM_KERN_ERR "stub %d: lost while %s (%d); wait %d status 0x%x; "
 	       "exit reason %u/0x%llx; last pc 0x%llx\n", s->pid, what, ret, p,
-	       status, er.ns, (unsigned long long) er.code, last.state.__pc);
+	       status, er.ns, (unsigned long long) er.code, this_last.state.__pc);
 	return EV_DEAD;
 }
 
@@ -634,13 +656,13 @@ again:
 	}
 
 	regs_to_state(regs, &st);
-	waiting_stub = s;
+	this_waiting = s;
 	if (stub_reply(s, &st)) {
-		waiting_stub = NULL;
+		this_waiting = NULL;
 		return stub_dead(s, "resuming", 0);
 	}
 	ret = stub_recv(s, -1);
-	waiting_stub = NULL;
+	this_waiting = NULL;
 
 	if (ret == RECV_WAKE) {
 		ret = stub_preempt(s, regs);
@@ -650,7 +672,7 @@ again:
 	if (ret != RECV_EXC)
 		return stub_dead(s, "waiting", ret);
 
-	state_to_regs(&last.state, regs);
+	state_to_regs(&this_last.state, regs);
 	if (get_fp(s, regs) != KERN_SUCCESS)
 		return stub_dead(s, "getting FP state", 0);
 
@@ -671,10 +693,10 @@ static struct um_stub *stub_by_pid(int pid)
 	return NULL;
 }
 
-static void stub_free(struct um_stub *s)
+/* stubs_lock held */
+static void stub_unlink(struct um_stub *s)
 {
 	struct um_stub **pp;
-	mach_port_t self = mach_task_self();
 
 	for (pp = &stubs; *pp; pp = &(*pp)->next) {
 		if (*pp == s) {
@@ -682,6 +704,13 @@ static void stub_free(struct um_stub *s)
 			break;
 		}
 	}
+}
+
+/* free a stub no longer (or never) on the list */
+static void stub_free(struct um_stub *s)
+{
+	mach_port_t self = mach_task_self();
+
 	if (s->reply)
 		mach_port_deallocate(self, s->reply);
 	if (s->thread)
@@ -698,7 +727,14 @@ static void stub_free(struct um_stub *s)
 /* Kill a stub process and forget it (os_kill_ptraced_process) */
 void um_stub_kill(int pid, int reap)
 {
-	struct um_stub *s = stub_by_pid(pid);
+	struct um_stub *s;
+	int flags;
+
+	flags = stubs_lock_irqsave();
+	s = stub_by_pid(pid);
+	if (s)
+		stub_unlink(s);
+	stubs_unlock_irqrestore(flags);
 
 	kill(pid, SIGKILL);
 	if (reap)
@@ -751,6 +787,15 @@ void um_stub_main(void)
 }
 
 static char stub_exe[PATH_MAX];
+static pthread_once_t stub_exe_once = PTHREAD_ONCE_INIT;
+
+static void stub_exe_init(void)
+{
+	uint32_t size = sizeof(stub_exe);
+
+	if (_NSGetExecutablePath(stub_exe, &size))
+		stub_exe[0] = '\0';
+}
 
 static int stub_create(struct um_stub *s)
 {
@@ -763,12 +808,9 @@ static int stub_create(struct um_stub *s)
 	pid_t pid;
 	int err;
 
-	if (!stub_exe[0]) {
-		uint32_t size = sizeof(stub_exe);
-
-		if (_NSGetExecutablePath(stub_exe, &size))
-			return -ENAMETOOLONG;
-	}
+	pthread_once(&stub_exe_once, stub_exe_init);
+	if (!stub_exe[0])
+		return -ENAMETOOLONG;
 
 	kr = mach_port_allocate(self, MACH_PORT_RIGHT_RECEIVE, &s->port);
 	if (kr == KERN_SUCCESS)
@@ -839,8 +881,9 @@ static void stub_measure_floor(struct um_stub *s)
 			break;
 		if (addr >= MACH_VM_MAX_ADDRESS)
 			break;
-		if (addr + size > stub_floor)
-			stub_floor = addr + size;
+		/* the highest any stub needs (stubs start on any CPU) */
+		__atomic_fetch_max(&stub_floor, addr + size,
+				   __ATOMIC_RELAXED);
 		addr += size;
 	}
 }
@@ -868,9 +911,27 @@ static void stub_keep_rest(struct um_stub *s)
 	}
 }
 
-/* Empty a new stub's address space and give it the stub pages */
-static uint32_t stub_page[UM_KERN_PAGE_SIZE / 4] __attribute__((aligned(16384)));
+/*
+ * The stub pages as mach_vm_write() copies them (whole, aligned pages):
+ * constant, so that stubs can be set up on several CPUs at once.
+ */
+static const uint32_t stub_code_page[UM_KERN_PAGE_SIZE / 4]
+	__attribute__((aligned(16384))) = {
+	/* STUB_SIGRETURN: mov x8, #__NR_rt_sigreturn; "svc" */
+	[0] = 0xd2800008u | (139 << 5), UM_BRK(UM_BRK_SYSCALL),
+	/* STUB_PARK */
+	[4] = UM_BRK(UM_BRK_PARK),
+};
 
+static const uint32_t stub_tls_page[UM_KERN_PAGE_SIZE / 4]
+	__attribute__((aligned(16384))) = {
+	0xd2800043u,			/* mov x3, #2 */
+	0xd2b00010u,			/* mov x16, #0x80000000 */
+	0xd4001001u,			/* svc #0x80: thread_set_tsd_base(x0) */
+	UM_BRK(UM_BRK_TLS_DONE),
+};
+
+/* Empty a new stub's address space and give it the stub pages */
 static int stub_setup(struct um_stub *s)
 {
 	mach_vm_address_t addr = 0, a;
@@ -916,26 +977,22 @@ static int stub_setup(struct um_stub *s)
 	stub_keep_rest(s);
 	stub_measure_floor(s);
 
-	/* mach_vm_write copies whole, aligned pages */
-	memset(stub_page, 0, sizeof(stub_page));
-	memcpy(stub_page, stub_code, sizeof(stub_code));
 	a = STUB_CODE;
 	kr = mach_vm_allocate(s->task, &a, UM_KERN_PAGE_SIZE, VM_FLAGS_FIXED);
 	if (kr == KERN_SUCCESS)
-		kr = mach_vm_write(s->task, STUB_CODE, (vm_offset_t) stub_page,
+		kr = mach_vm_write(s->task, STUB_CODE,
+				   (vm_offset_t) stub_code_page,
 				   UM_KERN_PAGE_SIZE);
 	if (kr == KERN_SUCCESS)
 		kr = mach_vm_protect(s->task, STUB_CODE, UM_KERN_PAGE_SIZE,
 				     FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-	memset(stub_page, 0, sizeof(stub_page));
-	memcpy(stub_page, stub_tls_tramp, sizeof(stub_tls_tramp));
 	a = STUB_TLS_TRAMP;
 	if (kr == KERN_SUCCESS)
 		kr = mach_vm_allocate(s->task, &a, UM_KERN_PAGE_SIZE,
 				      VM_FLAGS_FIXED);
 	if (kr == KERN_SUCCESS)
 		kr = mach_vm_write(s->task, STUB_TLS_TRAMP,
-				   (vm_offset_t) stub_page, UM_KERN_PAGE_SIZE);
+				   (vm_offset_t) stub_tls_page, UM_KERN_PAGE_SIZE);
 	if (kr == KERN_SUCCESS)
 		kr = mach_vm_protect(s->task, STUB_TLS_TRAMP, UM_KERN_PAGE_SIZE,
 				     FALSE, VM_PROT_NONE);
@@ -999,12 +1056,12 @@ int start_userspace(struct mm_id *mm_id)
 
 		if (th_get_state(s->thread, ARM_EXCEPTION_STATE64,
 				     (thread_state_t) &es, &cnt) != KERN_SUCCESS ||
-		    last.type != EXC_BREAKPOINT ||
+		    this_last.type != EXC_BREAKPOINT ||
 		    (es.__esr & 0xffff) != UM_BRK_FORKED) {
 			printk(UM_KERN_ERR "%s: stub %d failed to start "
 			       "(exception %d at 0x%llx); is the program signed "
 			       "with the custom x18 ABI entitlement?\n",
-			       __func__, s->pid, last.type, last.state.__pc);
+			       __func__, s->pid, this_last.type, this_last.state.__pc);
 			goto out_kill;
 		}
 	}
@@ -1013,8 +1070,13 @@ int start_userspace(struct mm_id *mm_id)
 	if (err)
 		goto out_kill;
 
-	s->next = stubs;
-	stubs = s;
+	{
+		int flags = stubs_lock_irqsave();
+
+		s->next = stubs;
+		stubs = s;
+		stubs_unlock_irqrestore(flags);
+	}
 	mm_id->pid = s->pid;
 	mm_id->host = s;
 	return 0;
@@ -1135,9 +1197,10 @@ void switch_threads(jmp_buf *me, jmp_buf *you)
 
 static jmp_buf initial_jmpbuf;
 
-static __thread void (*cb_proc)(void *arg);
-static __thread void *cb_arg;
-static __thread jmp_buf *cb_back;
+/* not __thread (see um_this_cpu()): initial_jmpbuf_lock() serializes */
+static void (*cb_proc)(void *arg);
+static void *cb_arg;
+static jmp_buf *cb_back;
 
 int start_idle_thread(void *stack, jmp_buf *switch_buf)
 {

@@ -21,6 +21,7 @@
 #include <kern_util.h>
 #include <os.h>
 #include <skas.h>
+#include <smp.h>
 #include <sysdep/mcontext.h>
 #include <um_malloc.h>
 #include <sys/ucontext.h>
@@ -83,18 +84,24 @@ static void sig_handler_common(int sig, struct siginfo *si, mcontext_t *mc)
 #define SIGCHLD_BIT 2
 #define SIGCHLD_MASK (1 << SIGCHLD_BIT)
 
-__thread int signals_enabled;
+#define SIGIPI_BIT 3
+#define SIGIPI_MASK (1 << SIGIPI_BIT)
+
+/* per CPU: see um_this_cpu() */
+struct um_cpu_signals um_cpu_signals[CONFIG_NR_CPUS];
+#define signals_pending (um_cpu_signals[um_this_cpu()].pending)
+#define signals_active (um_cpu_signals[um_this_cpu()].active)
 #if IS_ENABLED(CONFIG_UML_TIME_TRAVEL_SUPPORT)
 static int signals_blocked, signals_blocked_pending;
 #endif
-static __thread unsigned int signals_pending;
-static __thread unsigned int signals_active;
 
 /* SIGALRM bookkeeping, for the timer watchdog (timer_watchdog()) */
 static void start_timer_watchdog(void);
 static volatile unsigned long alrm_main, alrm_fwd, alrm_deferred,
 	alrm_repend, alrm_handled;
-static volatile long long alrm_last_ns;
+/* per CPU: when the timer thread last sent SIGALRM, when it last ran */
+static volatile long long alrm_sent_ns[CONFIG_NR_CPUS];
+static volatile long long alrm_last_ns[CONFIG_NR_CPUS];
 
 static void sig_handler(int sig, struct siginfo *si, mcontext_t *mc)
 {
@@ -144,7 +151,7 @@ static void timer_real_alarm_handler(mcontext_t *mc)
 	struct uml_pt_regs regs;
 
 	alrm_handled++;
-	alrm_last_ns = os_nsecs();
+	alrm_last_ns[uml_curr_cpu()] = os_nsecs();
 	if (mc != NULL)
 		get_regs_from_mc(&regs, mc);
 	else
@@ -176,6 +183,21 @@ static void timer_alarm_handler(int sig, struct siginfo *unused_si, mcontext_t *
 
 void deliver_alarm(void) {
     timer_alarm_handler(SIGALRM, NULL, NULL);
+}
+
+/* An IPI: os_send_ipi() (smp.c) */
+static void ipi_sig_handler(int sig, struct siginfo *unused_si, mcontext_t *mc)
+{
+	int enabled = signals_enabled;
+
+	if (!enabled) {
+		signals_pending |= SIGIPI_MASK;
+		return;
+	}
+
+	block_signals_trace();
+	os_run_ipis();
+	um_set_signals_trace(enabled);
 }
 
 void timer_set_signal_handler(void)
@@ -230,14 +252,55 @@ static void (*handlers[NSIG])(int sig, struct siginfo *si, mcontext_t *mc) = {
 	[SIGALRM] = timer_alarm_handler,
 
 	[SIGUSR1] = sigusr1_handler,
+	[IPI_SIGNAL] = ipi_sig_handler,
 };
 
-/* the thread that runs the kernel: the process's first */
-static pthread_t kernel_pthread;
+/*
+ * The threads that run the kernel, one per CPU: the process's first is
+ * CPU 0 (and handles the device interrupts), the others are started by
+ * os_start_cpu_thread().
+ */
+static pthread_t cpu_pthreads[CONFIG_NR_CPUS];
+#define kernel_pthread cpu_pthreads[0]
+/* only read on entry to a signal handler: no task switch can intervene */
+static __thread int is_cpu_thread;
+unsigned long um_cpu_slot;
+
+void os_note_cpu_thread(int cpu)
+{
+	cpu_pthreads[cpu] = pthread_self();
+	is_cpu_thread = 1;
+	pthread_setspecific(um_cpu_slot, (void *)(long) cpu);
+}
+
+pthread_t os_cpu_thread(int cpu)
+{
+	return cpu_pthreads[cpu];
+}
 
 static void __attribute__((constructor)) note_kernel_pthread(void)
 {
-	kernel_pthread = pthread_self();
+	pthread_key_t key;
+
+	if (pthread_key_create(&key, NULL)) {
+		fprintf(stderr, "uml: no pthread key for the CPU number\n");
+		abort();
+	}
+	um_cpu_slot = key;
+	/* um_this_cpu() reads the slot directly: check that it finds it */
+	pthread_setspecific(key, (void *) 0x5a);
+	if (IS_ENABLED(CONFIG_SMP) && um_this_cpu() != 0x5a) {
+		fprintf(stderr, "uml: cannot read the CPU number from the "
+			"thread's TSD\n");
+		abort();
+	}
+	os_note_cpu_thread(0);
+}
+
+/* the timer thread (time.c) sent this CPU its SIGALRM */
+void os_timer_sent(int cpu)
+{
+	alrm_sent_ns[cpu] = os_nsecs();
 }
 
 static void hard_handler(int sig, siginfo_t *si, void *p)
@@ -247,13 +310,14 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
 	int save_errno = *__error();
 
 	/*
-	 * Process-directed signals (the itimer's SIGALRM, SIGIO) may reach
-	 * any thread that does not block them, including ones libSystem
-	 * starts.  UML's signal state is per thread: pass them on to the
-	 * thread running the kernel.
+	 * Process-directed signals (SIGIO, SIGCHLD, ...) may reach any thread
+	 * that does not block them, including ones libSystem starts.  UML's
+	 * signal state is per thread: pass them on to CPU 0, which handles
+	 * device interrupts.  (The other CPUs block them; the timer thread
+	 * sends each CPU its own SIGALRM.)
 	 */
 	if ((sig == SIGALRM || sig == SIGIO || sig == SIGWINCH ||
-	     sig == SIGCHLD) && !pthread_main_np()) {
+	     sig == SIGCHLD) && !is_cpu_thread) {
 		if (sig == SIGALRM)
 			alrm_fwd++;
 		pthread_kill(kernel_pthread, sig);
@@ -268,35 +332,43 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
 }
 
 /*
- * The clock is a one-shot ITIMER_REAL: if its SIGALRM is ever lost, nothing
- * arms it again and every sleeper in UML sleeps forever (seen with GNOME).
- * Every second, if no timer interrupt has run for a while and the itimer
- * is not armed, report the SIGALRM bookkeeping and deliver one: a spurious
- * timer interrupt is harmless, the kernel just programs the next event.
+ * The clock events are one-shot timers: if a SIGALRM is ever lost, nothing
+ * arms the timer again and every sleeper on that CPU sleeps forever (seen
+ * with GNOME).  Every second, for each CPU, if a SIGALRM was sent and has
+ * not been handled for a second, or (CPU 0) no timer interrupt has run for
+ * a while and its timer is not armed, report the SIGALRM bookkeeping and
+ * deliver one: a spurious timer interrupt is harmless, the kernel just
+ * programs the next event.
  */
 static void *timer_watchdog(void *unused)
 {
 	unsigned long stalls = 0;
+	int cpu;
 
 	for (;;) {
-		struct itimerval it;
-		long long idle;
-
 		sleep(1);
-		idle = os_nsecs() - alrm_last_ns;
-		if (idle < 3 * 1000000000LL)
-			continue;
-		if (getitimer(ITIMER_REAL, &it) == 0 &&
-		    (it.it_value.tv_sec || it.it_value.tv_usec))
-			continue;	/* armed: just a long sleep */
-		if (stalls++ < 20)
-			fprintf(stderr, "uml: timer stalled %lld ms, itimer "
-				"disarmed; SIGALRM main %lu fwd %lu deferred "
-				"%lu repend %lu handled %lu: restarting it\n",
-				idle / 1000000, alrm_main, alrm_fwd,
-				alrm_deferred, alrm_repend, alrm_handled);
-		alrm_last_ns = os_nsecs();
-		pthread_kill(kernel_pthread, SIGALRM);
+		for (cpu = 0; cpu < CONFIG_NR_CPUS; cpu++) {
+			long long now = os_nsecs(), last = alrm_last_ns[cpu];
+			long long sent = alrm_sent_ns[cpu];
+			bool lost = sent > last && now - sent > 1000000000LL;
+
+			if (!cpu_pthreads[cpu])
+				continue;
+			if (!lost && (cpu || now - last < 3 * 1000000000LL ||
+				      os_timer_armed(cpu)))
+				continue;
+			if (stalls++ < 20)
+				fprintf(stderr, "uml: CPU %d timer stalled %lld "
+					"ms (%s); SIGALRM main %lu fwd %lu "
+					"deferred %lu repend %lu handled %lu: "
+					"restarting it\n", cpu,
+					(now - last) / 1000000,
+					lost ? "SIGALRM lost" : "timer disarmed",
+					alrm_main, alrm_fwd, alrm_deferred,
+					alrm_repend, alrm_handled);
+			alrm_last_ns[cpu] = now;
+			pthread_kill(cpu_pthreads[cpu], SIGALRM);
+		}
 	}
 	return NULL;
 }
@@ -309,7 +381,7 @@ static void start_timer_watchdog(void)
 	/* the thread blocks all signals: they go to the kernel thread */
 	sigfillset(&all);
 	pthread_sigmask(SIG_SETMASK, &all, &old);
-	alrm_last_ns = os_nsecs();
+	alrm_last_ns[0] = os_nsecs();
 	pthread_create(&t, NULL, timer_watchdog, NULL);
 	pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
@@ -327,6 +399,7 @@ void set_handler(int sig)
 	sigaddset(&action.sa_mask, SIGIO);
 	sigaddset(&action.sa_mask, SIGWINCH);
 	sigaddset(&action.sa_mask, SIGALRM);
+	sigaddset(&action.sa_mask, IPI_SIGNAL);
 	if (using_seccomp)
 		sigaddset(&action.sa_mask, SIGCHLD);
 
@@ -456,6 +529,9 @@ void unblock_signals(void)
 
 			sigchld_handler(SIGCHLD, NULL, &regs, NULL);
 		}
+
+		if (save_pending & SIGIPI_MASK)
+			os_run_ipis();
 
 		/*
 		 * Do not reenter the handler, but do not drop the alarm

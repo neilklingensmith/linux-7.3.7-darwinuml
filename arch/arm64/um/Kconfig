@@ -13,6 +13,10 @@ config UML_ARM64
 
 	select HAVE_PAGE_SIZE_16KB
 	select UML_HOST_DARWIN
+	# each CPU a host thread (os-Darwin/smp.c)
+	select UML_SUBARCH_SUPPORTS_SMP
+	# SMP: ticket spinlocks (asm-generic) and queued rwlocks
+	select ARCH_USE_QUEUED_RWLOCKS
 
 config UML_HOST_DARWIN
 	bool

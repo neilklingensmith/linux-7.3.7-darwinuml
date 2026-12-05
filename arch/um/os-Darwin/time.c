@@ -12,6 +12,8 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/time.h>
+#include <sys/event.h>
+#include <pthread.h>
 #include <kern_util.h>
 #include <os.h>
 #include <smp.h>
@@ -32,49 +34,105 @@ long long os_persistent_clock_emulation(void)
 }
 
 /*
- * macOS has no POSIX timer_create(): the (single, non-SMP) UML clock event
- * device is the process's ITIMER_REAL, which raises SIGALRM.
+ * macOS has no POSIX timer_create(), and the process's ITIMER_REAL is one
+ * timer for the whole process.  Each CPU's clock event device is instead a
+ * kqueue timer (ident: the CPU number) on timer_kq; a timer thread waits on
+ * it and sends the CPU's thread a SIGALRM when its timer expires.
+ * NOTE_CRITICAL: no timer coalescing (the default leeway would add up to
+ * milliseconds to short sleeps).
  */
-int os_timer_create(void)
+static int timer_kq = -1;
+static int timer_err;
+static pthread_once_t timer_once = PTHREAD_ONCE_INIT;
+static volatile int timer_armed[CONFIG_NR_CPUS];
+
+static void *timer_thread(void *unused)
 {
-	return 0;
+	struct kevent ev[8];
+	int i, n;
+
+	for (;;) {
+		n = kevent(timer_kq, NULL, 0, ev, 8, NULL);
+		if (n < 0 && errno != EINTR)
+			break;
+		for (i = 0; i < n; i++) {
+			int cpu = ev[i].ident;
+
+			if (ev[i].filter != EVFILT_TIMER ||
+			    cpu < 0 || cpu >= CONFIG_NR_CPUS)
+				continue;
+			if (ev[i].flags & EV_ONESHOT)
+				timer_armed[cpu] = 0;
+			os_timer_sent(cpu);
+			pthread_kill(os_cpu_thread(cpu), SIGALRM);
+		}
+	}
+	return NULL;
 }
 
-static int set_itimer(unsigned long long value, unsigned long long interval)
+static void timer_start(void)
 {
-	struct itimerval it;
+	sigset_t all, old;
+	pthread_t t;
 
-	/* a zero it_value would disarm the timer: round up to 1us */
-	if (value < 1000)
-		value = 1000;
-	it.it_value.tv_sec = value / UM_NSEC_PER_SEC;
-	it.it_value.tv_usec = (value % UM_NSEC_PER_SEC) / 1000;
-	it.it_interval.tv_sec = interval / UM_NSEC_PER_SEC;
-	it.it_interval.tv_usec = (interval % UM_NSEC_PER_SEC) / 1000;
-	if (interval && !it.it_interval.tv_sec && !it.it_interval.tv_usec)
-		it.it_interval.tv_usec = 1;
-	if (setitimer(ITIMER_REAL, &it, NULL) < 0)
+	timer_kq = kqueue();
+	if (timer_kq < 0) {
+		timer_err = -errno;
+		return;
+	}
+	/* the thread blocks every signal: they are for the CPU threads */
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &old);
+	timer_err = -um_darwin_to_linux_errno(pthread_create(&t, NULL,
+							     timer_thread, NULL));
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
+int os_timer_create(void)
+{
+	pthread_once(&timer_once, timer_start);
+	return timer_err;
+}
+
+static int set_timer(int cpu, unsigned long long nsecs, int oneshot)
+{
+	struct kevent ev;
+
+	/* a zero interval would fire at once, or never: at least 1us */
+	if (nsecs < 1000)
+		nsecs = 1000;
+	timer_armed[cpu] = 1;
+	EV_SET(&ev, cpu, EVFILT_TIMER, EV_ADD | EV_ENABLE |
+	       (oneshot ? EV_ONESHOT : 0), NOTE_NSECONDS | NOTE_CRITICAL,
+	       nsecs, NULL);
+	if (kevent(timer_kq, &ev, 1, NULL, 0, NULL) < 0)
 		return -errno;
 	return 0;
 }
 
 int os_timer_set_interval(int cpu, unsigned long long nsecs)
 {
-	return set_itimer(nsecs, nsecs);
+	return set_timer(cpu, nsecs, 0);
 }
 
 int os_timer_one_shot(int cpu, unsigned long long nsecs)
 {
-	set_itimer(nsecs, 0);
-	return 0;
+	return set_timer(cpu, nsecs, 1);
 }
 
 void os_timer_disable(int cpu)
 {
-	struct itimerval it;
+	struct kevent ev;
 
-	memset(&it, 0, sizeof(it));
-	setitimer(ITIMER_REAL, &it, NULL);
+	timer_armed[cpu] = 0;
+	EV_SET(&ev, cpu, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+	kevent(timer_kq, &ev, 1, NULL, 0, NULL);	/* ENOENT: not armed */
+}
+
+/* for the watchdog (signal.c): a one-shot timer set and not yet expired */
+int os_timer_armed(int cpu)
+{
+	return timer_armed[cpu];
 }
 
 long long os_nsecs(void)
@@ -101,11 +159,12 @@ void os_idle_sleep(void)
 	sigemptyset(&set);
 	sigaddset(&set, SIGALRM);
 	sigaddset(&set, SIGIO);
-	sigprocmask(SIG_BLOCK, &set, &old);
+	sigaddset(&set, IPI_SIGNAL);
+	pthread_sigmask(SIG_BLOCK, &set, &old);
 
 	if (!uml_need_resched() && !timer_alarm_pending() &&
 	    !os_signals_pending())
 		sigsuspend(&old);
 
-	sigprocmask(SIG_SETMASK, &old, NULL);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
 }

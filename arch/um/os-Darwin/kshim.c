@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/stdarg.h>
 #include <linux/string.h>
+#include <linux/spinlock.h>
 #include <linux/init.h>
 #include <os.h>
 #include <init.h>
@@ -49,13 +50,17 @@ extern void os_write_stdout(const char *s);
 int printf(const char *fmt, ...)
 {
 	static char buf[4096];
+	static DEFINE_RAW_SPINLOCK(lock);
+	unsigned long flags;
 	va_list args;
 	int n;
 
+	raw_spin_lock_irqsave(&lock, flags);
 	va_start(args, fmt);
 	n = vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 	os_write_stdout(buf);
+	raw_spin_unlock_irqrestore(&lock, flags);
 	return n;
 }
 

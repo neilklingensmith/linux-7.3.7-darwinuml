@@ -28,6 +28,7 @@
 #include <skas.h>
 #include <as-layout.h>
 #include <um_codemap.h>
+#include <smp.h>
 #include "darwin_skas.h"
 
 int syscall_stub_flush(struct mm_id *mm_idp)
@@ -80,9 +81,13 @@ unsigned long um_patch_code(uint32_t *insn, unsigned long n)
 	return patched;
 }
 
-/* buffer for building code pages: mach_vm_write sends whole pages */
+/*
+ * Buffers for building code pages (mach_vm_write sends whole pages), one per
+ * CPU: map() runs on any of them, and is not preempted.
+ */
 #define CODE_CHUNK (4 * UM_KERN_PAGE_SIZE)
-static uint32_t code_buf[CODE_CHUNK / 4] __attribute__((aligned(16384)));
+static uint32_t code_bufs[CONFIG_NR_CPUS][CODE_CHUNK / 4]
+	__attribute__((aligned(16384)));
 
 /*
  * Rewrite the code in a chunk of an executable mapping: the ranges in code
@@ -115,6 +120,7 @@ static int map_code(struct um_stub *s, unsigned long virt, unsigned long len,
 {
 	mach_vm_address_t addr = virt;
 	unsigned long done;
+	uint32_t *code_buf = code_bufs[uml_curr_cpu()];
 	kern_return_t kr;
 
 	kr = mach_vm_map(s->task, &addr, len, 0,

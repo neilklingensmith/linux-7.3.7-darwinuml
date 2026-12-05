@@ -161,6 +161,8 @@ void os_idle_sleep(void)
 	sigaddset(&set, SIGIO);
 	sigaddset(&set, IPI_SIGNAL);
 	pthread_sigmask(SIG_BLOCK, &set, &old);
+	/* outside any handler here: the CPU's own mask (see signal.c) */
+	os_check_base_mask(um_this_cpu(), &old);
 
 	if (!uml_need_resched() && !timer_alarm_pending() &&
 	    !os_signals_pending())

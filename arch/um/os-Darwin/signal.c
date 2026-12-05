@@ -297,6 +297,77 @@ static void __attribute__((constructor)) note_kernel_pthread(void)
 	os_note_cpu_thread(0);
 }
 
+/*
+ * Each CPU thread's host signal mask, outside handlers, for the UML
+ * signals: CPU 0 takes all of them; the others block the device ones and
+ * the PM wakeup (os_start_secondary()) and take their own SIGALRM and IPIs.
+ * A handler that returns (sigreturn) on another CPU's thread than the one
+ * it was entered on would install the first CPU's mask on the second: on
+ * CPU 0, SIGIO blocked, so every later device interrupt is lost (a hung
+ * system, all its tasks waiting for block I/O).  hard_handler() corrects
+ * the mask it returns to, os_idle_sleep() checks the CPU's mask, and the
+ * watchdog reports either.
+ */
+static const int uml_sigs[] = { SIGIO, SIGWINCH, SIGCHLD, SIGUSR1, SIGALRM,
+				IPI_SIGNAL };
+#define UML_SIGS_DEVICE 4	/* the first 4: blocked on CPUs other than 0 */
+static volatile unsigned long mig_count, badidle_count;
+static volatile int mig_sig, mig_from, mig_to, badidle_cpu;
+static volatile unsigned int badidle_mask;
+
+static int uml_sig_base_blocked(int cpu, int i)
+{
+	return cpu != 0 && i < UML_SIGS_DEVICE;
+}
+
+/*
+ * Give *mask, a mask of CPU from's thread, to CPU to's thread: the UML
+ * signals the base mask of from blocks or not are set as to's base mask
+ * has them; those blocked beyond from's base (by a handler) stay blocked.
+ */
+static int move_mask(sigset_t *mask, int from, int to)
+{
+	int i, changed = 0;
+
+	for (i = 0; i < (int)(sizeof(uml_sigs) / sizeof(uml_sigs[0])); i++) {
+		int sig = uml_sigs[i];
+		int blocked = sigismember(mask, sig);
+
+		if (blocked && !uml_sig_base_blocked(from, i))
+			continue;	/* blocked by more than the base */
+		if (blocked == uml_sig_base_blocked(to, i))
+			continue;
+		if (uml_sig_base_blocked(to, i))
+			sigaddset(mask, sig);
+		else
+			sigdelset(mask, sig);
+		changed = 1;
+	}
+	return changed;
+}
+
+/* in os_idle_sleep(), outside any handler: *mask is CPU cpu's mask */
+void os_check_base_mask(int cpu, sigset_t *mask)
+{
+	unsigned int was = *(unsigned int *)mask;
+	int i;
+
+	for (i = 0; i < (int)(sizeof(uml_sigs) / sizeof(uml_sigs[0])); i++)
+		if (!sigismember(mask, uml_sigs[i]) !=
+		    !uml_sig_base_blocked(cpu, i))
+			break;
+	if (i == (int)(sizeof(uml_sigs) / sizeof(uml_sigs[0])))
+		return;
+	for (i = 0; i < (int)(sizeof(uml_sigs) / sizeof(uml_sigs[0])); i++)
+		if (uml_sig_base_blocked(cpu, i))
+			sigaddset(mask, uml_sigs[i]);
+		else
+			sigdelset(mask, uml_sigs[i]);
+	badidle_cpu = cpu;
+	badidle_mask = was;
+	badidle_count++;
+}
+
 /* the timer thread (time.c) sent this CPU its SIGALRM */
 void os_timer_sent(int cpu)
 {
@@ -326,7 +397,20 @@ static void hard_handler(int sig, siginfo_t *si, void *p)
 	}
 	if (sig == SIGALRM)
 		alrm_main++;
-	(*handlers[sig])(sig, (struct siginfo *)si, mc);
+	{
+		int cpu_in = um_this_cpu(), cpu_out;
+
+		(*handlers[sig])(sig, (struct siginfo *)si, mc);
+		/* the handler slept, and its task woke on another CPU */
+		cpu_out = um_this_cpu();
+		if (cpu_out != cpu_in) {
+			move_mask(&uc->uc_sigmask, cpu_in, cpu_out);
+			mig_sig = sig;
+			mig_from = cpu_in;
+			mig_to = cpu_out;
+			mig_count++;
+		}
+	}
 
 	*__error() = save_errno;
 }
@@ -344,10 +428,23 @@ static void *timer_watchdog(void *unused)
 {
 	static unsigned int ipi_seen[CONFIG_NR_CPUS];
 	unsigned long stalls = 0, ipi_stalls = 0;
+	unsigned long mig_seen = 0, badidle_seen = 0;
 	int cpu;
 
 	for (;;) {
 		sleep(1);
+		if (mig_count != mig_seen) {
+			mig_seen = mig_count;
+			fprintf(stderr, "uml: signal %d handler entered on CPU %d "
+				"returned on CPU %d: mask corrected (%lu times)\n", mig_sig,
+				mig_from, mig_to, mig_seen);
+		}
+		if (badidle_count != badidle_seen) {
+			badidle_seen = badidle_count;
+			fprintf(stderr, "uml: CPU %d idled with host mask %#x, "
+				"not its own: corrected (%lu times)\n", badidle_cpu,
+				badidle_mask, badidle_seen);
+		}
 		/*
 		 * An IPI pending for a second (os_send_ipi() signals only
 		 * when the word was empty): report the CPU's signal state and

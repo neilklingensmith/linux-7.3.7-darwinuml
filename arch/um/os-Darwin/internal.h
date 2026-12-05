@@ -52,6 +52,7 @@ int timer_alarm_pending(void);
 void os_note_cpu_thread(int cpu);
 pthread_t os_cpu_thread(int cpu);
 void os_timer_sent(int cpu);
+void os_check_base_mask(int cpu, sigset_t *mask);
 
 /*
  * time.c

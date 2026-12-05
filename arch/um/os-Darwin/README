@@ -120,7 +120,8 @@ virtual monitor of its window's size.  build-darwin/scripts/run-gnome.sh boots i
 and ssh in with "ssh -p 2222 gnome@localhost" (password gnome).  There
 are no GDM login screens over RDP: GNOME's remote login needs
 gnome-remote-desktop's --system and --handover modes, which Alpine builds
-it without.  The console stays a root shell; the session's log is
+it without.  The console has a login prompt
+(root's password: salvinio, ROOT_PASS in gnome-files.sh); the session's log is
 /var/log/gnome-rdp.log.  With a display instead (below), the same image
 shows GDM's login screen on it:
   VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901

@@ -5,7 +5,8 @@
 # /var/log/gnome-rdp.log says "RDP server started":
 #   sdl-freerdp /v:localhost /u:gnome /p:gnome /cert:ignore /dynamic-resolution
 #   ssh -p 2222 gnome@localhost          (password gnome)
-# The UML console stays a root shell; "poweroff" there shuts down.
+# The UML console has a login prompt (root's password: ROOT_PASS in
+# gnome-files.sh); "poweroff" there, as root, shuts down.
 #
 # VNC=PORT gives UML a display instead (vnc=, see arch/um/drivers/vnc_kern.c)
 # starting at VNCSIZE (default 1280x800; GNOME's display settings change
@@ -23,5 +24,5 @@ if [ -n "$VNC" ]; then
 	set -- "vnc=$VNC,${VNCSIZE:-1280x800},password=${VNCPASS:-gnome}" "$@"
 	FWD=${FWD:-"2222:22"}
 fi
-MEM=${MEM:-4G} FWD=${FWD:-"3389:3389 2222:22"} IMG=${IMG:-gnome.img} \
+MEM=${MEM:-8G} FWD=${FWD:-"3389:3389 2222:22"} IMG=${IMG:-gnome.img} \
 	exec scripts/run-net.sh "$@"

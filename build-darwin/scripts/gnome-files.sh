@@ -1,8 +1,8 @@
 #!/bin/bash
 # Configure the tree $ROOT that mkgnome.sh installed GNOME into, for UML:
-# busybox init (a root shell on tty0, the UML console), the mounts and
-# daemons GNOME needs, a user "gnome" (username and password: RDP_USER,
-# RDP_PASS) and sshd on port 22.  Then, at boot:
+# busybox init (a login prompt on tty0, the UML console; root's password:
+# ROOT_PASS), the mounts and daemons GNOME needs, a user "gnome" in group
+# wheel (username and password: RDP_USER, RDP_PASS) and sshd on port 22.  Then, at boot:
 #  - if UML has a display (vnc= on its command line: /dev/dri/card0), GDM's
 #    login screen on it, with eudev, elogind and polkit as GDM needs;
 #  - if not, the user's headless GNOME session, served over RDP on port
@@ -14,6 +14,7 @@ R=${ROOT:?}
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 RDP_USER=${RDP_USER:-gnome}
 RDP_PASS=${RDP_PASS:-gnome}
+ROOT_PASS=${ROOT_PASS:-salvinio}
 
 mv $R/etc/inittab $R/etc/inittab.alpine
 cat > $R/etc/inittab <<'EOF'
@@ -41,7 +42,7 @@ cat > $R/etc/inittab <<'EOF'
 # itself for daemonized already (OpenSSH's daemonized()), doesn't fork, and
 # init waits for it for ever.
 ::respawn:/usr/sbin/sshd -D
-tty0::respawn:/bin/sh -l
+tty0::respawn:/sbin/getty 38400 tty0 linux
 ::shutdown:/bin/umount -a -r
 EOF
 echo uml > $R/etc/hostname
@@ -58,9 +59,23 @@ chroot $R sh -c 'getent passwd gnome-remote-desktop >/dev/null ||
 	adduser -S -D -H -h /var/lib/gnome-remote-desktop -s /sbin/nologin \
 		-G nogroup gnome-remote-desktop' || true
 chroot $R adduser -D -g "GNOME" $RDP_USER
-for g in video input audio; do chroot $R addgroup $RDP_USER $g; done
-# a password, for ssh
+for g in wheel video input audio; do chroot $R addgroup $RDP_USER $g; done
+# passwords: the user's (ssh, GDM), root's (the console's login prompt;
+# the minirootfs locks root)
 echo "$RDP_USER:$RDP_PASS" | chroot $R chpasswd
+echo "root:$ROOT_PASS" | chroot $R chpasswd
+# Gentoo's prompt (its /etc/bash/bashrc.d/10-gentoo-color.bash): red host
+# for root, green user@host for the others, blue directory.  /etc/profile
+# sources this after setting Alpine's own PS1.
+cat > $R/etc/profile.d/gentoo-prompt.sh <<'EOF'
+if [ -n "$BASH_VERSION" -o -n "$BB_ASH_VERSION" ]; then
+	if [ "$(id -u)" -eq 0 ]; then
+		PS1='\[\e[01;31m\]\h\[\e[01;34m\] \w \$\[\e[00m\] '
+	else
+		PS1='\[\e[01;32m\]\u@\h\[\e[01;34m\] \w \$\[\e[00m\] '
+	fi
+fi
+EOF
 # sshd: its host keys made now, not at each boot
 chroot $R ssh-keygen -A
 

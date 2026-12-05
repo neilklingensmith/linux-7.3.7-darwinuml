@@ -12,7 +12,11 @@
 # password VNCPASS (default gnome): the image then shows GDM's login screen
 # on it, and there is no RDP.  View it with the Mac's Screen Sharing:
 #   VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901
+#
+# NCPUS (default 4) virtual CPUs: GNOME's software rendering (llvmpipe)
+# runs threads on all of them.
 cd "$(dirname "$0")/.." || exit 1
+set -- "ncpus=${NCPUS:-4}" "$@"
 if [ -n "$VNC" ]; then
 	set -- "vnc=$VNC,${VNCSIZE:-1280x800},password=${VNCPASS:-gnome}" "$@"
 	FWD=${FWD:-"2222:22"}

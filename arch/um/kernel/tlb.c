@@ -295,40 +295,52 @@ void flush_tlb_mm(struct mm_struct *mm)
 /*
  * A TLB shootdown.  Page table changes reach the host's mappings lazily:
  * a process syncs them (um_tlb_sync()) before it runs in its stub.  Under
- * SMP the process may be running in its stub on another CPU, with host
- * mappings of pages the caller is about to free or reuse; so, as hardware
- * waits for other CPUs to drop their TLB entries, wait for that CPU to
- * stop the process (it syncs before running it again).
+ * SMP the process may be running in its stub on other CPUs (threads of it
+ * on each), with host mappings of pages the caller is about to free or
+ * reuse; so, as hardware waits for other CPUs to drop their TLB entries,
+ * wait for those CPUs to stop the process (they sync before running it
+ * again).
  *
- * The caller has marked the change (um_tlb_mark_sync()).  The runner
+ * The caller has marked the change (um_tlb_mark_sync()).  A runner
  * (userspace() in os-Darwin/skas/process.c) reads sync_req, syncs, sets
- * mm_id->running, and once its stub is parked and stale wake-ups drained,
- * checks sync_req again before resuming the process.  With full barriers
- * on both sides, either it sees this sync_req, or this sees it running
- * and kicks it.  While running is set, the runner takes no lock: the
- * caller may hold page table locks, which the sync takes.
+ * its CPU's mm_id->running[], and once its stub thread is parked and stale
+ * wake-ups drained, checks sync_req again before resuming the process.
+ * With full barriers on both sides, either it sees this sync_req, or this
+ * sees it running and kicks it.  While running, the runner takes no lock:
+ * the caller may hold page table locks, which the sync takes.
  */
 void um_tlb_flush_running(struct mm_struct *mm)
 {
 	struct mm_id *id = &mm->context.id;
-	unsigned long running;
+	unsigned long running[NR_CPUS];
+	int cpu, self = raw_smp_processor_id();
+	bool any = false;
 
 	if (mm == &init_mm || !id->host)
 		return;
 
 	__atomic_add_fetch(&id->sync_req, 1, __ATOMIC_SEQ_CST);
-	running = __atomic_load_n(&id->running, __ATOMIC_SEQ_CST);
-	if (!running)
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+		running[cpu] = __atomic_load_n(&id->running[cpu],
+					       __ATOMIC_SEQ_CST);
+		if (!running[cpu])
+			continue;
+		/*
+		 * In an interrupt on a CPU that runs it: this CPU cannot stop
+		 * the process until we return.  Not expected to happen.
+		 */
+		if (WARN_ON_ONCE(cpu == self)) {
+			running[cpu] = 0;
+			continue;
+		}
+		os_stub_kick(id, cpu);
+		any = true;
+	}
+	if (!any)
 		return;
-	/*
-	 * In an interrupt on the CPU that runs it: that CPU cannot stop the
-	 * process until we return.  Not expected to happen.
-	 */
-	if (WARN_ON_ONCE((running & 0xff) == raw_smp_processor_id() + 1))
-		return;
-
-	os_stub_kick(id);
-	while (READ_ONCE(id->running) == running)
-		cpu_relax();
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
+		while (running[cpu] &&
+		       READ_ONCE(id->running[cpu]) == running[cpu])
+			cpu_relax();
 }
 #endif

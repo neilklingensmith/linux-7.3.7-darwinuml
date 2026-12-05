@@ -6,17 +6,38 @@
 #define __UM_DARWIN_SKAS_H
 
 #include <stdint.h>
+#include <pthread.h>
 #include <mach/mach.h>
 
 /* A stub host process: one per UML address space (mm) */
 #define UM_STUB_KEEP 16
 
+struct um_stub;
+
+/*
+ * A host thread of a stub: one per CPU that has run the process, used by
+ * that CPU alone, so that threads of the process run on several CPUs at
+ * once (UML threads are not tied to host threads: any of the process's
+ * threads runs on the stub thread of the CPU it runs on).
+ */
+struct um_sthread {
+	mach_port_t thread;
+	mach_port_t port;	/* its exception port: receive + send right */
+	mach_port_t reply;	/* send-once right: the thread waits on it */
+	unsigned long tls;	/* tpidrro_el0 last given to the thread */
+	struct um_stub *stub;
+};
+
 struct um_stub {
 	int pid;
-	mach_port_t task, thread;
-	mach_port_t port;	/* its exception port: receive + send right */
-	mach_port_t reply;	/* send-once right: the stub waits on it */
-	unsigned long tls;	/* tpidrro_el0 last given to the stub */
+	mach_port_t task;
+	struct um_sthread th[CONFIG_NR_CPUS];	/* by CPU */
+	/*
+	 * Threads running the TLS trampoline, which is executable only
+	 * while some do (it holds a host svc); tls_lock: a host mutex.
+	 */
+	pthread_mutex_t tls_lock;
+	int tls_users;
 	int map_err;		/* first failed map(), reported at resume */
 	unsigned long map_err_addr;
 	/*

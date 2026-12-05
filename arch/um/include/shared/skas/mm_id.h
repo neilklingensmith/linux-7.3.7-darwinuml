@@ -24,19 +24,19 @@ struct mm_id {
 	/* the host's state for the stub process (os-Darwin/skas) */
 	void *host;
 	/*
-	 * SMP TLB shootdown (um_tlb_flush_running() in kernel/tlb.c): the
-	 * CPU running the process in its stub, as (run << 8) | (cpu + 1)
-	 * (0: none), and a count of page table changes made since, which
-	 * the stub must not run without syncing first.
+	 * SMP TLB shootdown (um_tlb_flush_running() in kernel/tlb.c): for
+	 * each CPU, whether it runs the process in its stub, as
+	 * (run << 8) | (cpu + 1) (0: not), and a count of page table changes,
+	 * which no CPU runs the process without having synced first.
 	 */
-	unsigned long running;
+	unsigned long running[CONFIG_NR_CPUS];
 	unsigned int sync_req;
 #endif
 };
 
 #ifdef CONFIG_UML_HOST_DARWIN
-/* make the CPU running the process in its stub stop it (os-Darwin/skas) */
-void os_stub_kick(struct mm_id *mm_id);
+/* make CPU cpu, running the process in its stub, stop it (os-Darwin/skas) */
+void os_stub_kick(struct mm_id *mm_id, int cpu);
 #endif
 
 struct mutex *__get_turnstile(struct mm_id *mm_id);

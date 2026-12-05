@@ -1,0 +1,29 @@
+# Settings for scripts/run-gnome.sh: copy to build-darwin/gnome.conf (or
+# name another file with run-gnome.sh -c FILE, or UML_CONF=FILE) and edit.
+# KEY=VALUE lines; environment variables of the same names override them
+# (MEM=16G scripts/run-gnome.sh).  Unset keys take the defaults shown.
+
+# UML's memory and virtual CPUs (1-8)
+#MEM=8G
+#NCPUS=4
+
+# the root filesystem image, relative to build-darwin
+#IMG=gnome.img
+
+# a display on the Mac's localhost:VNC (GDM's login screen); leave VNC
+# empty or unset for headless GNOME served over RDP on port 3389
+#VNC=5901
+#VNCSIZE=1280x800
+#VNCPASS=gnome
+
+# TCP ports of the Mac's localhost forwarded to the guest, HOSTPORT:GUESTPORT
+# (default "2222:22" with VNC, "3389:3389 2222:22" without)
+#FWD="2222:22"
+
+# more kernel arguments
+#CMDLINE=""
+
+# the UML program, gvproxy, and vec0's MAC address
+#LINUX=./linux
+#GVPROXY=./gvproxy
+#MAC=5a:94:ef:e4:0c:ee

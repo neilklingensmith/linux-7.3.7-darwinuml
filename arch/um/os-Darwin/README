@@ -114,8 +114,14 @@ GNOME: build-darwin/scripts/mkgnome.sh builds build-darwin/gnome.img, an
 Alpine image with GNOME Shell running headless (llvmpipe, on NCPUS
 virtual CPUs, default 4) under busybox init, served over RDP by gnome-remote-desktop (user and password
 gnome/gnome; gnome-files.sh holds the setup), which gives each client a
-virtual monitor of its window's size.  build-darwin/scripts/run-gnome.sh boots it (4G) with port
-3389 forwarded; after about a minute connect with
+virtual monitor of its window's size.  build-darwin/scripts/run-gnome.sh
+boots it, starting gvproxy itself (as run-net.sh does), with port 3389
+forwarded.  Its settings (MEM, default 8G; NCPUS; VNC; ports; ...) come
+from build-darwin/gnome.conf (scripts/gnome.conf.example; -c FILE names
+another), and environment variables of the same names override them;
+"run-gnome.sh -n" shows them and the command line.  It refuses to start
+when the image is in use (another UML on it) or a port is taken.  After
+about a minute connect with
   sdl-freerdp /v:localhost /u:gnome /p:gnome /cert:ignore
 and ssh in with "ssh -p 2222 gnome@localhost" (password gnome).  There
 are no GDM login screens over RDP: GNOME's remote login needs

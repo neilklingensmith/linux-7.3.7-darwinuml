@@ -157,6 +157,23 @@ config UML_RTC
 	  by providing a fake RTC clock that causes a wakeup at the right
 	  time.
 
+config UML_VNC
+	bool "Display served over VNC"
+	depends on UML_HOST_DARWIN
+	select INPUT
+	# DRM needs HAS_DMA and HAS_IOMEM, which UML has only emulated
+	select UML_DMA_EMULATION
+	select UML_IOMEM_EMULATION
+	select DRM
+	select DRM_KMS_HELPER
+	select DRM_GEM_SHMEM_HELPER
+	help
+	  A display for UML: a KMS device with one fixed mode, a keyboard
+	  and a tablet, which the host program serves to VNC clients.  Turn
+	  it on with vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD] on
+	  the command line.  Compositors such as mutter run on it with
+	  software rendering, as on a simple framebuffer.
+
 config UML_PCI
 	bool
 	select FORCE_PCI

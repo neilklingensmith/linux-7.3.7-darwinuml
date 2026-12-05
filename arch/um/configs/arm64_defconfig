@@ -56,6 +56,9 @@ CONFIG_FUSE_FS=y
 CONFIG_EXT4_FS_POSIX_ACL=y
 CONFIG_EXT4_FS_SECURITY=y
 CONFIG_INPUT_EVDEV=y
+# a display over VNC (vnc=); no fbdev: UML has no VTs for a console on it
+CONFIG_UML_VNC=y
+# CONFIG_DRM_FBDEV_EMULATION is not set
 CONFIG_UML_NET_VECTOR=y
 # CONFIG_HOSTFS is not set
 # CONFIG_UML_RANDOM is not set

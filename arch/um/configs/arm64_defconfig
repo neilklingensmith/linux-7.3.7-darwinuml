@@ -1,5 +1,6 @@
 CONFIG_LOCALVERSION="-um-darwin"
-# CONFIG_SWAP is not set
+# swap files and partitions (swapon), for builds bigger than mem=
+CONFIG_SWAP=y
 CONFIG_SYSVIPC=y
 CONFIG_POSIX_MQUEUE=y
 CONFIG_NO_HZ_IDLE=y
@@ -71,3 +72,7 @@ CONFIG_CON_CHAN="null"
 CONFIG_SSL_CHAN="null"
 CONFIG_SMP=y
 CONFIG_NR_CPUS=8
+# report tasks blocked for a minute, with their stacks
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=60

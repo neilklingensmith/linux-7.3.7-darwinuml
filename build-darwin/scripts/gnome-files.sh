@@ -1,12 +1,13 @@
 #!/bin/bash
 # Configure the tree $ROOT that mkgnome.sh installed GNOME into, for UML:
 # busybox init (a root shell on tty0, the UML console), the mounts and
-# daemons GNOME needs, and a user "gnome" (username and password: RDP_USER,
-# RDP_PASS) whose headless GNOME session, started at boot, is served over
-# RDP on port 3389; sshd on port 22.
-#
-# No GDM login screens: GNOME's remote login needs gnome-remote-desktop's
-# --system and --handover modes, which Alpine builds it without (systemd).
+# daemons GNOME needs, a user "gnome" (username and password: RDP_USER,
+# RDP_PASS) and sshd on port 22.  Then, at boot:
+#  - if UML has a display (vnc= on its command line: /dev/dri/card0), GDM's
+#    login screen on it, with eudev, elogind and polkit as GDM needs;
+#  - if not, the user's headless GNOME session, served over RDP on port
+#    3389.  (No GDM there: GNOME's remote login needs gnome-remote-desktop's
+#    --system and --handover modes, which Alpine builds it without.)
 set -e
 R=${ROOT:?}
 # commands run in the chroot need Alpine's PATH, not the build host's
@@ -32,7 +33,9 @@ cat > $R/etc/inittab <<'EOF'
 ::sysinit:/bin/sh -c '[ ! -e /sys/class/net/vec0 ] || /sbin/ifup vec0'
 ::sysinit:/bin/sh -c 'mkdir -p /run/dbus && /usr/bin/dbus-daemon --system'
 ::sysinit:/sbin/syslogd
-::once:/usr/local/sbin/gnome-rdp
+# a display: GDM on it; none: the headless session over RDP (gnome-rdp)
+::sysinit:/usr/local/sbin/display-setup
+::once:/usr/local/sbin/gnome-start
 # sshd in the foreground, restarted by init.  "::sysinit:/usr/sbin/sshd"
 # would hang the boot: sshd started by init with no controlling tty takes
 # itself for daemonized already (OpenSSH's daemonized()), doesn't fork, and
@@ -62,6 +65,35 @@ echo "$RDP_USER:$RDP_PASS" | chroot $R chpasswd
 chroot $R ssh-keygen -A
 
 mkdir -p $R/usr/local/sbin
+cat > $R/usr/local/sbin/display-setup <<'EOF'
+#!/bin/sh
+# Boot-time setup for GNOME.  /tmp's X11 and ICE socket directories must be
+# root's, as systemd-tmpfiles would make them: otherwise the first session
+# (GDM's greeter) creates them, and Xwayland in the user's session refuses
+# them (gnome-shell then aborts: "Failed to start X Wayland").
+for d in /tmp/.X11-unix /tmp/.ICE-unix; do
+	mkdir -p $d && chown root:root $d && chmod 1777 $d
+done
+[ -e /dev/dri/card0 ] || exit 0
+# a display: what GDM's seat needs.  eudev tags the display and input
+# devices for elogind's seat0; elogind gives them to the active session.
+/sbin/udevd --daemon
+/sbin/udevadm trigger --action=add --type=subsystems
+/sbin/udevadm trigger --action=add --type=devices
+/sbin/udevadm settle
+/usr/libexec/elogind/elogind --daemon
+/usr/lib/polkit-1/polkitd --no-debug > /var/log/polkitd.log 2>&1 &
+EOF
+cat > $R/usr/local/sbin/gnome-start <<'EOF'
+#!/bin/sh
+# GDM on the display if there is one, else the headless session over RDP
+[ -e /dev/dri/card0 ] || exec /usr/local/sbin/gnome-rdp
+while :; do
+	/usr/sbin/gdm
+	sleep 2
+done
+EOF
+chmod 755 $R/usr/local/sbin/display-setup $R/usr/local/sbin/gnome-start
 # as root: the user's runtime directory, then the session
 cat > $R/usr/local/sbin/gnome-rdp <<EOF
 #!/bin/sh

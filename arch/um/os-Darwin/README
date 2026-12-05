@@ -105,10 +105,28 @@ virtual monitor of its window's size.  build-darwin/scripts/run-gnome.sh boots i
 3389 forwarded; after about a minute connect with
   sdl-freerdp /v:localhost /u:gnome /p:gnome /cert:ignore
 and ssh in with "ssh -p 2222 gnome@localhost" (password gnome).  There
-are no GDM login screens: GNOME's remote login needs gnome-remote-desktop's
---system and --handover modes, which Alpine builds it without.
-The console stays a root shell; the session's log is
-/var/log/gnome-rdp.log.
+are no GDM login screens over RDP: GNOME's remote login needs
+gnome-remote-desktop's --system and --handover modes, which Alpine builds
+it without.  The console stays a root shell; the session's log is
+/var/log/gnome-rdp.log.  With a display instead (below), the same image
+shows GDM's login screen on it:
+  VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901
+(password gnome), and runs eudev, elogind and polkit for GDM's seat.
+
+Display: CONFIG_UML_VNC, turned on with
+  vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]
+gives UML a KMS device of one fixed mode (default 1280x800), a keyboard
+and a tablet (drivers/vnc_kern.c), and the host program serves the screen
+to VNC clients on ADDR:PORT (default 127.0.0.1; vnc_user.c here), such as
+the Mac's Screen Sharing.  Compositors render into dumb buffers in
+software (Mesa's kms_swrast) as on any simple display; each commit copies
+the damaged rectangles into the host's copy of the screen, which client
+threads send as Raw rectangles in the client's pixel format.  Input comes
+back as key codes (from X keysyms, US layout) and absolute pointer events
+on a pipe the kernel reads from an IRQ.  There is no text console on the
+display: UML has no VTs (GDM and elogind handle a seat without them).  The
+password is VNC authentication (DES): it keeps other local users out, but
+anything not on localhost should go through an ssh tunnel.
 
 Building: see build-darwin/scripts (kbuild-vm.sh builds vmlinux in a Linux
 VM, fetch.sh copies its products back, then

@@ -6,6 +6,16 @@
 #   sdl-freerdp /v:localhost /u:gnome /p:gnome /cert:ignore /dynamic-resolution
 #   ssh -p 2222 gnome@localhost          (password gnome)
 # The UML console stays a root shell; "poweroff" there shuts down.
+#
+# VNC=PORT gives UML a display instead (vnc=, see arch/um/drivers/vnc_kern.c)
+# of VNCSIZE (default 1280x800), served on the Mac's localhost:PORT with
+# password VNCPASS (default gnome): the image then shows GDM's login screen
+# on it, and there is no RDP.  View it with the Mac's Screen Sharing:
+#   VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901
 cd "$(dirname "$0")/.." || exit 1
+if [ -n "$VNC" ]; then
+	set -- "vnc=$VNC,${VNCSIZE:-1280x800},password=${VNCPASS:-gnome}" "$@"
+	FWD=${FWD:-"2222:22"}
+fi
 MEM=${MEM:-4G} FWD=${FWD:-"3389:3389 2222:22"} IMG=${IMG:-gnome.img} \
 	exec scripts/run-net.sh "$@"

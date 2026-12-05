@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build build-darwin/gnome.img: Alpine aarch64 with a headless GNOME session
-# served over RDP (gnome-remote-desktop), for scripts/run-gnome.sh.
+# Build build-darwin/gnome.img: Alpine aarch64 with GNOME, for
+# scripts/run-gnome.sh: GDM's login screen on a display (vnc=), or else a
+# headless GNOME session served over RDP (gnome-remote-desktop).
 #
 # Runs in the Linux VM: Alpine's own apk installs the packages into the
 # minirootfs inside a chroot, in a user namespace that maps root to us and
@@ -10,14 +11,20 @@ set -e
 VER=${VER:-3.24.4}
 SIZE=${SIZE:-8G}
 OUT=${OUT:-/Users/neil/linux-7.3.7/build-darwin/gnome.img}
+# where the VM writes the image (VMIMG=/dev/shm/gnome.img: in memory)
+VMIMG=${VMIMG:-/tmp/gnome/gnome.img}
 TAR=alpine-minirootfs-$VER-aarch64.tar.gz
 PKGS="dbus dbus-x11 gnome-shell gnome-session gnome-settings-daemon
   gnome-remote-desktop gnome-console pipewire wireplumber mesa-dri-gallium
   adwaita-icon-theme font-cantarell font-dejavu openssl
-  gdm polkit-common fuse3 openssh-server"
-# gdm and polkit-common: gnome-shell needs their typelibs (gdm is not run);
+  gdm polkit-common fuse3 openssh-server
+  eudev elogind polkit polkit-elogind accountsservice xwayland mesa-gbm"
+# gdm: the login screen on a display (vnc=); gnome-shell needs its typelibs,
+# and polkit-common's, without one too;
 # fuse3: gnome-remote-desktop's clipboard is a FUSE mount (fusermount3);
-# openssh-server: ssh in (run-gnome.sh forwards the Mac's port 2222 to it)
+# openssh-server: ssh in (run-gnome.sh forwards the Mac's port 2222 to it);
+# eudev, elogind, polkit, accountsservice: GDM's seat and its user list;
+# xwayland: X clients in sessions; mesa-gbm: mutter's buffers on a display
 D=$(cd "$(dirname "$0")" && pwd)
 
 ssh gentoovm "mkdir -p /tmp/gnome; cd /tmp/gnome;
@@ -40,13 +47,13 @@ ROOT=root bash gnome-files.sh
 umount -l root/dev root/proc
 rm -f root/etc/resolv.conf
 du -sh root
-rm -f gnome.img; truncate -s $SIZE gnome.img
-mkfs.ext4 -q -F -L gnome -d root gnome.img
+rm -f $VMIMG; truncate -s $SIZE $VMIMG
+mkfs.ext4 -q -F -L gnome -d root $VMIMG
 rm -rf root
-ls -ls gnome.img
+ls -ls $VMIMG
 OUTER
 # compressed over ssh, written sparse (the image is mostly unused space)
-ssh gentoovm "gzip -1 -c /tmp/gnome/gnome.img" | gunzip -c |
+ssh gentoovm "gzip -1 -c $VMIMG" | gunzip -c |
 	dd of="$OUT" bs=1m conv=sparse status=none
-ssh gentoovm 'rm -f /tmp/gnome/gnome.img'
+ssh gentoovm "rm -f $VMIMG"
 ls -ls "$OUT"

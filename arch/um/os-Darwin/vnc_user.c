@@ -273,8 +273,13 @@ static int keysym_to_key(uint32_t ks)
 		{ 0xffc7, KEY_F10 }, { 0xffc8, KEY_F11 }, { 0xffc9, KEY_F12 },
 		{ 0xffe1, KEY_LEFTSHIFT }, { 0xffe2, KEY_RIGHTSHIFT },
 		{ 0xffe3, KEY_LEFTCTRL }, { 0xffe4, KEY_RIGHTCTRL },
-		{ 0xffe5, KEY_CAPSLOCK }, { 0xffe7, KEY_LEFTMETA },
-		{ 0xffe8, KEY_RIGHTMETA }, { 0xffe9, KEY_LEFTALT },
+		/*
+		 * Meta_L/R are Alt, as in X's PC keymaps: the Mac's Screen
+		 * Sharing sends Option as Meta, and GNOME's Alt shortcuts
+		 * (Ctrl+Alt+arrow, ...) want Alt.  Super_L/R are the logo key.
+		 */
+		{ 0xffe5, KEY_CAPSLOCK }, { 0xffe7, KEY_LEFTALT },
+		{ 0xffe8, KEY_RIGHTALT }, { 0xffe9, KEY_LEFTALT },
 		{ 0xffea, KEY_RIGHTALT }, { 0xffeb, KEY_LEFTMETA },
 		{ 0xffec, KEY_RIGHTMETA }, { 0xffff, KEY_DELETE },
 		{ 0xfe03, KEY_RIGHTALT },	/* ISO_Level3_Shift (AltGr) */

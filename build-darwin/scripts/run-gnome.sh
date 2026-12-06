@@ -33,6 +33,11 @@
 #   CMDLINE=         more kernel arguments
 #   LINUX=./linux    the UML program;  GVPROXY=./gvproxy
 #   MAC=5a:94:ef:e4:0c:ee  vec0's MAC (gvproxy leases it 192.168.127.2)
+#   WATCH=1          watch UML for hangs (scripts/umlwatch.sh): when the
+#                    guest's sshd stops answering for some minutes, lldb
+#                    records the host threads' stacks and a core into
+#                    build-darwin/watch/IMAGE-TIME/, which also logs how
+#                    UML ended; WATCH=0: no watcher
 # An environment variable set to the empty string overrides too (VNC= gives
 # RDP even if the configuration file sets VNC).
 #
@@ -51,7 +56,7 @@
 # The UML console has a login prompt (root's password: ROOT_PASS in
 # gnome-files.sh); "poweroff" there, as root, shuts down.
 
-KEYS="MEM NCPUS IMG VNC VNCSIZE VNCPASS FWD CMDLINE LINUX GVPROXY MAC"
+KEYS="MEM NCPUS IMG VNC VNCSIZE VNCPASS FWD CMDLINE LINUX GVPROXY MAC WATCH"
 B=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 me=$(basename "$0")
 
@@ -126,6 +131,7 @@ def CMDLINE ''
 def LINUX ./linux
 def GVPROXY ./gvproxy
 def MAC 5a:94:ef:e4:0c:ee
+def WATCH 1
 
 # check them
 bad() { eval "f=\$from_$1"; die "$1=\"$2\" (from $f): $3"; }
@@ -141,6 +147,7 @@ for f in $FWD; do
 	[[ $f =~ ^[0-9]+:[0-9]+$ ]] || bad FWD "$FWD" "\"$f\" is not HOSTPORT:GUESTPORT"
 done
 [[ $MAC =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || bad MAC "$MAC" "not a MAC address"
+[[ $WATCH =~ ^[01]$ ]] || bad WATCH "$WATCH" "not 0 or 1"
 
 cd "$B" || exit 1
 [ -x "$LINUX" ] || die "no $B/$LINUX: build it (arch/um/os-Darwin/README)"
@@ -176,7 +183,8 @@ D=$(mktemp -d /tmp/uml-net.XXXXXX) || exit 1
 "$GVPROXY" -listen-vfkit "unixgram://$D/net.sock" -listen "unix://$D/api.sock" \
 	-ssh-port -1 -log-file "$D/gvproxy.log" &
 GVPID=$!
-trap 'kill $GVPID 2>/dev/null; wait $GVPID 2>/dev/null; rm -rf "$D"' EXIT
+WPID=
+trap 'kill $GVPID $WPID 2>/dev/null; wait $GVPID $WPID 2>/dev/null; rm -rf "$D"' EXIT
 for i in $(seq 50); do
 	[ -S "$D/net.sock" ] && [ -S "$D/api.sock" ] && break
 	kill -0 $GVPID 2>/dev/null || die "gvproxy exited: $(tail -3 "$D/gvproxy.log" 2>/dev/null)"
@@ -192,9 +200,33 @@ for f in $FWD; do
 done
 [ -n "$VNC" ] && echo "$me: display: open vnc://localhost:$VNC (password $VNCPASS)" >&2
 
+# the hang watcher: finds this UML by its gvproxy socket (unique to this
+# run), and checks the guest's sshd through the port forwarded to 22
+if [ "$WATCH" = 1 ]; then
+	W=$B/watch/$(basename "$IMG" .img)-$(date +%Y%m%d-%H%M%S)
+	sshport=
+	for f in $FWD; do [ "${f##*:}" = 22 ] && { sshport=${f%%:*}; break; }; done
+	mkdir -p "$W" && touch "$W/.start"
+	"$B/scripts/umlwatch.sh" watch "$W" "dst=$D/net.sock" $sshport </dev/null >/dev/null 2>&1 &
+	WPID=$!
+	echo "$me: hang watcher: $W/watch.log${sshport:+ (sshd at localhost:$sshport)}" >&2
+fi
+
 # On a terminal, run linux as a job of its own, as an interactive shell
 # would: its setsid() then fails and it keeps the terminal (window size
 # changes, Ctrl-C on a hung boot).  Otherwise it starts a session of its
 # own and the console's resize helper cannot take the terminal.
 [ -t 0 ] && set -m
 "$LINUX" "$@" vec0:transport=unixgram,dst="$D/net.sock",mac="$MAC"
+rc=$?
+if [ "$WATCH" = 1 ]; then
+	how="exit status $rc"
+	[ $rc -gt 128 ] && how="killed by signal $((rc - 128)) (SIG$(kill -l $((rc - 128)) 2>/dev/null))"
+	{
+		echo "$(date '+%F %T') linux ended: $how"
+		find ~/Library/Logs/DiagnosticReports -newer "$W/.start" -type f 2>/dev/null |
+			sed 's/^/    crash report: /'
+	} >> "$W/watch.log"
+	rm -f "$W/.start"
+fi
+exit $rc

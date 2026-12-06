@@ -27,3 +27,8 @@
 #LINUX=./linux
 #GVPROXY=./gvproxy
 #MAC=5a:94:ef:e4:0c:ee
+
+# watch UML for hangs (scripts/umlwatch.sh): lldb stacks and a core in
+# build-darwin/watch/IMAGE-TIME/ when the guest's sshd stops answering, and
+# a log of how UML ended; 0 turns it off
+#WATCH=1

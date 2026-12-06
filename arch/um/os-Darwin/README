@@ -146,6 +146,16 @@ PIE (--enable-host-pie), at the repo's version, into build-darwin/pkgs/.
 In the guest: sudo pacman -U gcc-*.pkg.tar.*, and IgnorePkg = gcc in
 /etc/pacman.conf.
 
+Hangs: run-gnome.sh starts scripts/umlwatch.sh with each UML (WATCH=1).
+It checks every 30 s that the guest's sshd sends its greeting through the
+forwarded port; after 5 failures in a row lldb attaches, writes all host
+threads' stacks and the timer/IPI/signal state, saves a core and detaches,
+into build-darwin/watch/IMAGE-TIME/, whose watch.log also records how
+linux ended (exit status or signal, new crash reports).  For a hang ssh
+does not see (a frozen display): scripts/umlwatch.sh dump DIR.  lldb
+cannot attach to a stopped process, and a failed attach kills it, so the
+watcher leaves a SIGSTOPped UML alone.
+
 Display: CONFIG_UML_VNC, turned on with
   vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]
 gives UML a KMS device, a keyboard and a tablet (drivers/vnc_kern.c), and

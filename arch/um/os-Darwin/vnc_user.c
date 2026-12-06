@@ -91,6 +91,7 @@ struct client {
 	uint64_t resize_deadline;	/* its SetDesktopSize waits until */
 	struct pixfmt pf;
 	bool want_update;	/* an update request is outstanding */
+	bool mac_keys;		/* Apple's Screen Sharing: Alt is Command */
 	struct rect requested;
 	unsigned char keys[(KEY_MAX + 1) / 8];	/* pressed, to release on exit */
 	int buttons;
@@ -274,9 +275,9 @@ static int keysym_to_key(uint32_t ks)
 		{ 0xffe1, KEY_LEFTSHIFT }, { 0xffe2, KEY_RIGHTSHIFT },
 		{ 0xffe3, KEY_LEFTCTRL }, { 0xffe4, KEY_RIGHTCTRL },
 		/*
-		 * Meta_L/R are Alt, as in X's PC keymaps: the Mac's Screen
-		 * Sharing sends Option as Meta, and GNOME's Alt shortcuts
-		 * (Ctrl+Alt+arrow, ...) want Alt.  Super_L/R are the logo key.
+		 * Meta_L/R are Alt, as in X's PC keymaps.  Super_L/R are the
+		 * logo key.  (The Mac's Screen Sharing sends Option as Meta_L
+		 * and Command as Alt_L: see key_event().)
 		 */
 		{ 0xffe5, KEY_CAPSLOCK }, { 0xffe7, KEY_LEFTALT },
 		{ 0xffe8, KEY_RIGHTALT }, { 0xffe9, KEY_LEFTALT },
@@ -298,6 +299,14 @@ static void key_event(struct client *c, int down, uint32_t keysym)
 {
 	int key = keysym_to_key(keysym);
 
+	/*
+	 * Apple's Screen Sharing sends Command (left or right) as Alt_L and
+	 * Option as Meta_L: make Command the logo key (Super), as on a PC
+	 * keyboard's key in the same place; Option is then Alt (Meta_L's
+	 * mapping).
+	 */
+	if (c->mac_keys && (keysym == 0xffe9 || keysym == 0xffea))
+		key = keysym == 0xffe9 ? KEY_LEFTMETA : KEY_RIGHTMETA;
 	if (!key)
 		return;
 	if (down)
@@ -622,7 +631,7 @@ static int handle_message(struct client *c)
 	case 2: {	/* SetEncodings: we send Raw, which all clients take */
 		unsigned int n;
 		unsigned char e[4];
-		bool ds = false, eds = false;
+		bool ds = false, eds = false, mac = false;
 		char list[256];
 		int len = 0;
 
@@ -636,11 +645,16 @@ static int handle_message(struct client *c)
 			enc = (int32_t)get32(e);
 			ds |= enc == ENC_DESKTOP_SIZE;
 			eds |= enc == ENC_EXTENDED_DESKTOP_SIZE;
+			/* Apple's own encodings: the Mac's Screen Sharing */
+			mac |= enc == 1002 || enc == 1011;
 			if (len < (int)sizeof(list) - 16)
 				len += snprintf(list + len, sizeof(list) - len,
 						" %d", enc);
 		}
 		note("client encodings:%s\n", len ? list : " none");
+		if (mac && !c->mac_keys)
+			note("client is the Mac's Screen Sharing: Command is Super, Option is Alt\n");
+		c->mac_keys = mac;
 		pthread_mutex_lock(&lock);
 		c->desktop_size = ds;
 		/* the first time: confirm we take SetDesktopSize */

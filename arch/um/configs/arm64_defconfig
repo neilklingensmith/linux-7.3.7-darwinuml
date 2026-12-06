@@ -1,6 +1,9 @@
 CONFIG_LOCALVERSION="-um-darwin"
 # swap files and partitions (swapon), for builds bigger than mem=
 CONFIG_SWAP=y
+# Landlock, the unprivileged sandbox (pacman's download sandbox uses it)
+CONFIG_SECURITY=y
+CONFIG_SECURITY_LANDLOCK=y
 CONFIG_SYSVIPC=y
 CONFIG_POSIX_MQUEUE=y
 CONFIG_NO_HZ_IDLE=y

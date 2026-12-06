@@ -133,6 +133,14 @@ shows GDM's login screen on it:
   VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901
 (password gnome), and runs eudev, elogind and polkit for GDM's seat.
 
+Arch: build-darwin/scripts/mkarch.sh builds build-darwin/arch.img, Arch
+Linux ARM with GNOME under systemd (arch-files.sh holds the setup: user
+and password gnome/gnome in wheel with sudo, root's password ROOT_PASS,
+vec0 by systemd-networkd, sshd, a getty on tty0, no VTs for logind).  Boot
+it with GDM on the display:
+  IMG=arch.img VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901
+(It has no RDP session: without VNC, GDM finds no display.)
+
 Display: CONFIG_UML_VNC, turned on with
   vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]
 gives UML a KMS device, a keyboard and a tablet (drivers/vnc_kern.c), and

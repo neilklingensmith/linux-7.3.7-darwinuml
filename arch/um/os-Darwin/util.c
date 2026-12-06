@@ -46,25 +46,14 @@ int raw(int fd)
 	return 0;
 }
 
+/*
+ * uname -m.  macOS calls this machine "arm64"; Linux calls it "aarch64",
+ * and Linux userspace knows only that name (systemd aborts at startup on
+ * any machine name it does not know).
+ */
 void setup_machinename(char *machine_out)
 {
-	struct utsname host;
-
-	uname(&host);
-#if IS_ENABLED(CONFIG_UML_X86)
-# if !IS_ENABLED(CONFIG_64BIT)
-	if (!strcmp(host.machine, "x86_64")) {
-		strcpy(machine_out, "i686");
-		return;
-	}
-# else
-	if (!strcmp(host.machine, "i686")) {
-		strcpy(machine_out, "x86_64");
-		return;
-	}
-# endif
-#endif
-	strcpy(machine_out, host.machine);
+	strcpy(machine_out, "aarch64");
 }
 
 void setup_hostinfo(char *buf, int len)

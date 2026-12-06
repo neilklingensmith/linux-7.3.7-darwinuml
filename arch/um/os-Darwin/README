@@ -139,7 +139,12 @@ and password gnome/gnome in wheel with sudo, root's password ROOT_PASS,
 vec0 by systemd-networkd, sshd, a getty on tty0, no VTs for logind).  Boot
 it with GDM on the display:
   IMG=arch.img VNC=5901 scripts/run-gnome.sh;  open vnc://localhost:5901
-(It has no RDP session: without VNC, GDM finds no display.)
+(It has no RDP session: without VNC, GDM finds no display.)  Arch links
+gcc's own programs (gcc, cc1, collect2, ...) non-PIE, so they do not run;
+build-darwin/scripts/mkarchgcc.sh rebuilds Arch's gcc package with them
+PIE (--enable-host-pie), at the repo's version, into build-darwin/pkgs/.
+In the guest: sudo pacman -U gcc-*.pkg.tar.*, and IgnorePkg = gcc in
+/etc/pacman.conf.
 
 Display: CONFIG_UML_VNC, turned on with
   vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]

@@ -34,6 +34,11 @@ Host differences from os-Linux:
     macOS maps no unsigned file pages executable.  The kernel still sees
     an fd; os_map_memory and the os_*_file calls recognise it.
   - Page size 16K and 3-level page tables (47-bit address space).
+  - Time: the guest's clock is CLOCK_UPTIME_RAW, which stops while the
+    Mac sleeps, as a Linux machine's monotonic clock does over a suspend
+    (CLOCK_MONOTONIC counts through sleep, and the guest woke to find
+    every watchdog's deadline long past).  After a sleep the wall clock is
+    set from the Mac's (hostsleep.c); CLOCK_BOOTTIME does not count sleep.
   - Signals: SIGIO and the like are process-directed and may land on any
     thread (libSystem starts some); signal.c passes them on to CPU 0's
     thread.  UML's signal state (signals_enabled, ...) is per CPU.

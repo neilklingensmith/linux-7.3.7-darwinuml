@@ -135,12 +135,28 @@ int os_timer_armed(int cpu)
 	return timer_armed[cpu];
 }
 
+/*
+ * The guest's clock (its clocksource, so CLOCK_MONOTONIC and every timer
+ * in it) stops while the Mac sleeps, as Linux's monotonic clock does over
+ * a suspend: CLOCK_UPTIME_RAW, like the kqueue timers of the clock events.
+ * The Mac's CLOCK_MONOTONIC goes on counting through sleep, and with it a
+ * guest woke to find minutes or hours gone at once: systemd killed its
+ * services for missed watchdog pings, RCU reported stalls, and so on.
+ * The wall clock is put right after a sleep (hostsleep.c, os_slept_ns()).
+ */
 long long os_nsecs(void)
 {
-	struct timespec ts;
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return timespec_to_ns(&ts);
+/* How long the Mac has slept since it started: time counted by
+ * CLOCK_MONOTONIC_RAW but not by CLOCK_UPTIME_RAW */
+long long os_slept_ns(void)
+{
+	long long up = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	long long all = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+
+	return all - up;
 }
 
 void os_idle_prepare(void)

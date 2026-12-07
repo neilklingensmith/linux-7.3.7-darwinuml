@@ -11,6 +11,11 @@
  * simple display with no GPU: they render in software into dumb buffers.
  * There is no text console on it (UML has no VTs).
  *
+ * The display can instead come from another driver: with display=virtio
+ * (the default when CONFIG_UML_VIRTIO_GPU is set), this driver keeps the
+ * keyboard, pointer and VNC server, and the virtio-gpu device
+ * (virtio_gpu_um.c) shows its scanout through vnc_display_*() (vnc_kern.h).
+ *
  * The screen lives in the host (vnc_user.h): each commit copies the
  * damaged parts of the framebuffer there.
  *
@@ -57,6 +62,7 @@
 #include <irq_kern.h>
 #include <os.h>
 #include "vnc_user.h"
+#include "vnc_kern.h"
 
 #define DRIVER_NAME	"umvnc"
 /* the largest of the usual monitor modes offered */
@@ -74,7 +80,11 @@ static struct {
 	char password[64];
 	void *screen;		/* the host's */
 	int fd;			/* events from the host */
-} vnc = { .width = 1280, .height = 800 };
+	bool external;		/* another driver shows the display */
+} vnc = {
+	.width = 1280, .height = 800,
+	.external = IS_ENABLED(CONFIG_UML_VIRTIO_GPU),
+};
 
 static int __init vnc_setup(char *str)
 {
@@ -93,6 +103,11 @@ static int __init vnc_setup(char *str)
 	while ((opt = strsep(&str, ","))) {
 		if (!strncmp(opt, "password=", 9)) {
 			strscpy(vnc.password, opt + 9);
+		} else if (!strcmp(opt, "display=umvnc")) {
+			vnc.external = false;
+		} else if (!strcmp(opt, "display=virtio") &&
+			   IS_ENABLED(CONFIG_UML_VIRTIO_GPU)) {
+			vnc.external = true;
 		} else if (sscanf(opt, "%dx%d", &w, &h) == 2 &&
 			   w >= VNC_MIN_WIDTH && h >= VNC_MIN_HEIGHT &&
 			   w <= VNC_MAX_WIDTH && h <= VNC_MAX_HEIGHT) {
@@ -104,16 +119,19 @@ static int __init vnc_setup(char *str)
 	}
 	return 1;
 bad:
-	pr_err("vnc: expected vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]\n");
+	pr_err("vnc: expected vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD][,display=umvnc|virtio]\n");
 	vnc.port = 0;
 	return 1;
 }
 __setup("vnc=", vnc_setup);
 __uml_help(vnc_setup,
-"vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD]\n"
+"vnc=[ADDR:]PORT[,WIDTHxHEIGHT][,password=PASSWORD][,display=umvnc|virtio]\n"
 "    A display (KMS device, keyboard, pointer) served to VNC clients on\n"
 "    ADDR:PORT (default address 127.0.0.1); its preferred mode is\n"
-"    WIDTHxHEIGHT (default 1280x800), or the size a client asks for.\n\n"
+"    WIDTHxHEIGHT (default 1280x800), or the size a client asks for.\n"
+"    display=virtio (the default if built with CONFIG_UML_VIRTIO_GPU)\n"
+"    shows the virtio-gpu device's screen; display=umvnc a simple KMS\n"
+"    device of this driver's own.\n\n"
 );
 
 struct vnc_device {
@@ -132,7 +150,11 @@ struct vnc_device {
 	int cur_width, cur_height;		/* the host's screen */
 	int pref_width, pref_height;		/* the preferred mode */
 	bool switching;				/* offering only that */
+	const struct vnc_display_ops *ext_ops;	/* the external display */
+	void *ext_data;
 };
+
+static struct vnc_device *vnc_vd;
 
 static inline struct vnc_device *to_vnc(struct drm_device *dev)
 {
@@ -519,6 +541,15 @@ static void vnc_request_size(struct vnc_device *vd, int w, int h)
 	if (w < VNC_MIN_WIDTH || h < VNC_MIN_HEIGHT ||
 	    w > VNC_MAX_WIDTH || h > VNC_MAX_HEIGHT)
 		return;
+	if (vnc.external) {
+		spin_lock(&vd->lock);
+		vd->pref_width = w;
+		vd->pref_height = h;
+		if (vd->ext_ops)
+			vd->ext_ops->request_size(vd->ext_data, w, h);
+		spin_unlock(&vd->lock);
+		return;
+	}
 	spin_lock(&vd->lock);
 	vd->pref_width = w;
 	vd->pref_height = h;
@@ -527,6 +558,84 @@ static void vnc_request_size(struct vnc_device *vd, int w, int h)
 	schedule_work(&vd->hotplug_work);
 	mod_delayed_work(system_wq, &vd->restore_work, VNC_SWITCH_TIMEOUT);
 }
+
+/* ---- an external display ---- */
+
+bool vnc_display_wanted(void)
+{
+	return vnc.external && vnc_vd;
+}
+EXPORT_SYMBOL_GPL(vnc_display_wanted);
+
+void *vnc_display_attach(const struct vnc_display_ops *ops, void *data,
+			 int *width, int *height)
+{
+	struct vnc_device *vd = vnc_vd;
+	void *screen = NULL;
+
+	if (!vnc_display_wanted())
+		return NULL;
+	spin_lock_irq(&vd->lock);
+	if (!vd->ext_ops) {
+		vd->ext_ops = ops;
+		vd->ext_data = data;
+		*width = vd->pref_width;
+		*height = vd->pref_height;
+		screen = vnc.screen;
+	}
+	spin_unlock_irq(&vd->lock);
+	return screen;
+}
+EXPORT_SYMBOL_GPL(vnc_display_attach);
+
+void vnc_display_detach(void)
+{
+	struct vnc_device *vd = vnc_vd;
+
+	spin_lock_irq(&vd->lock);
+	vd->ext_ops = NULL;
+	vd->ext_data = NULL;
+	spin_unlock_irq(&vd->lock);
+	vnc_blank(1);
+}
+EXPORT_SYMBOL_GPL(vnc_display_detach);
+
+void vnc_display_set_size(int width, int height)
+{
+	struct vnc_device *vd = vnc_vd;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vd->lock, flags);
+	if (width != vd->cur_width || height != vd->cur_height) {
+		vd->cur_width = width;
+		vd->cur_height = height;
+		vnc_user_resize(width, height);
+	}
+	spin_unlock_irqrestore(&vd->lock, flags);
+}
+EXPORT_SYMBOL_GPL(vnc_display_set_size);
+
+void vnc_display_damage(int x, int y, int w, int h)
+{
+	vnc_damage(x, y, w, h);
+}
+EXPORT_SYMBOL_GPL(vnc_display_damage);
+
+void vnc_display_blank(int blank)
+{
+	vnc_blank(blank);
+}
+EXPORT_SYMBOL_GPL(vnc_display_blank);
+
+void vnc_display_cursor(const u32 *argb, int w, int h, int hot_x, int hot_y)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	vnc_user_cursor(argb, w, h, hot_x, hot_y);
+	local_irq_restore(flags);
+}
+EXPORT_SYMBOL_GPL(vnc_display_cursor);
 
 /* ---- input ---- */
 
@@ -635,8 +744,13 @@ static int vnc_probe(struct platform_device *pdev)
 	struct vnc_device *vd;
 	int ret;
 
-	vd = devm_drm_dev_alloc(&pdev->dev, &vnc_driver, struct vnc_device,
-				dev);
+	/* with another driver's display, no DRM device of its own */
+	if (vnc.external)
+		vd = devm_kzalloc(&pdev->dev, sizeof(*vd), GFP_KERNEL) ?:
+			ERR_PTR(-ENOMEM);
+	else
+		vd = devm_drm_dev_alloc(&pdev->dev, &vnc_driver,
+					struct vnc_device, dev);
 	if (IS_ERR(vd))
 		return PTR_ERR(vd);
 	spin_lock_init(&vd->lock);
@@ -644,9 +758,11 @@ static int vnc_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&vd->restore_work, vnc_restore_work);
 	vd->cur_width = vd->pref_width = vnc.width;
 	vd->cur_height = vd->pref_height = vnc.height;
-	ret = vnc_display_init(vd);
-	if (ret)
-		return ret;
+	if (!vnc.external) {
+		ret = vnc_display_init(vd);
+		if (ret)
+			return ret;
+	}
 	ret = vnc_input_init(&pdev->dev, vd);
 	if (ret)
 		return ret;
@@ -655,6 +771,11 @@ static int vnc_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 	platform_set_drvdata(pdev, vd);
+	vnc_vd = vd;
+	if (vnc.external) {
+		pr_info("vnc: the display is the virtio-gpu device's\n");
+		return 0;
+	}
 	return drm_dev_register(&vd->dev, 0);
 }
 

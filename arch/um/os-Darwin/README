@@ -183,6 +183,27 @@ display: UML has no VTs (GDM and elogind handle a seat without them).  The
 password is VNC authentication (DES): it keeps other local users out, but
 anything not on localhost should go through an ssh tunnel.
 
+GPU: CONFIG_UML_VIRTIO_GPU (drivers/virtio_gpu_um.c) puts a virtio-gpu
+device inside the kernel, for the upstream virtio-gpu driver
+(/dev/dri/card0 and renderD128), and makes the VNC screen its scanout;
+vnc_kern.c then keeps only the keyboard, tablet and server, and
+vnc=...,display=umvnc gives its own display back.  There is no host
+process and no socket: a small virtio transport keeps the config space in
+memory and makes split virtqueues in guest memory, and an ordered
+workqueue reads them as the device (descriptors hold physical addresses;
+without VIRTIO_F_ACCESS_PLATFORM the driver does not use the DMA API),
+carries out the commands and calls the driver's callbacks.  So far 2D
+only: resources backed by guest memory, one scanout (flushes copy into the
+screen), and the cursor plane, whose image goes to VNC clients with the
+Cursor pseudo-encoding so they draw the pointer themselves (clients
+without it show none).  The device's EDID gives the preferred mode (the
+screen's size, or the one a client asked for) and range limits from which
+the kernel infers the usual modes up to 3840x2400; while a client's
+request is new it offers that mode alone, as vnc_kern.c does.  The
+upstream driver gained a "hotplug_mode_update" connector property for
+mutter.  Next: 3D (virglrenderer on Metal, through ANGLE), with the
+renderer in the host layer of the same process.
+
 Building: see build-darwin/scripts (kbuild-vm.sh builds vmlinux in a Linux
 VM, fetch.sh copies its products back, then
   make -f arch/um/os-Darwin/host/Makefile KOBJ=build-darwin

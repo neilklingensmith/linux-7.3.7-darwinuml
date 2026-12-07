@@ -174,6 +174,24 @@ config UML_VNC
 	  the command line.  Compositors such as mutter run on it with
 	  software rendering, as on a simple framebuffer.
 
+config UML_VIRTIO_GPU
+	tristate "virtio-gpu device for the VNC display"
+	depends on UML_VNC && VIRTIO_MENU
+	select VIRTIO
+	select DRM_VIRTIO_GPU
+	help
+	  A virtio-gpu device inside the kernel, for the upstream virtio-gpu
+	  driver (/dev/dri/card0 and renderD128): its screen is the VNC
+	  display, which then keeps only the keyboard, pointer and server
+	  (vnc=...,display=umvnc gives the VNC driver's own display back).
+	  The device and its transport need no host process: the kernel
+	  carries out the driver's commands itself.  2D only, so far:
+	  compositors render in software, as on the VNC driver's display,
+	  but VNC clients that take cursor shapes draw the pointer
+	  themselves.
+
+	  If unsure, say N.
+
 config UML_PCI
 	bool
 	select FORCE_PCI

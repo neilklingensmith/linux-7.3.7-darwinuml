@@ -261,6 +261,7 @@ struct virtio_gpu_device {
 	struct virtio_device *vdev;
 
 	struct virtio_gpu_output outputs[VIRTIO_GPU_MAX_SCANOUTS];
+	struct drm_property *hotplug_mode_update;
 	uint32_t num_scanouts;
 
 	struct virtio_gpu_queue ctrlq;

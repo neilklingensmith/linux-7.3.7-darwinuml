@@ -305,6 +305,19 @@ static int vgdev_output_init(struct virtio_gpu_device *vgdev, int index)
 	drm_connector_helper_add(connector, &virtio_gpu_conn_helper_funcs);
 	if (vgdev->has_edid)
 		drm_connector_attach_edid_property(connector);
+	/*
+	 * The host decides the size (its window's): compositors take the
+	 * preferred mode on a hotplug rather than restore a stored one.
+	 * mutter looks for the property by this name, as qxl and vmwgfx
+	 * have it.
+	 */
+	if (!vgdev->hotplug_mode_update)
+		vgdev->hotplug_mode_update =
+			drm_property_create_range(dev, DRM_MODE_PROP_IMMUTABLE,
+						  "hotplug_mode_update", 0, 1);
+	if (vgdev->hotplug_mode_update)
+		drm_object_attach_property(&connector->base,
+					   vgdev->hotplug_mode_update, 1);
 
 	drm_simple_encoder_init(dev, encoder, DRM_MODE_ENCODER_VIRTUAL);
 	drm_encoder_helper_add(encoder, &virtio_gpu_enc_helper_funcs);

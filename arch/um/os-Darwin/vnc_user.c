@@ -529,15 +529,25 @@ static int send_update(struct client *c)
 	reason = c->size_reason;
 	status = c->size_status;
 	c->size_pending = false;
-	if (size_pending)	/* the client will want all of the new size */
-		c->requested = (struct rect){ 0, 0, w, h };
-	rect_clip(&c->requested, &(struct rect){ 0, 0, w, h });
-	r = c->dirty;
-	rect_clip(&r, &c->requested);
-	/* what is outside the requested area stays dirty for later */
-	if (r.x1 == c->dirty.x1 && r.y1 == c->dirty.y1 &&
-	    r.x2 == c->dirty.x2 && r.y2 == c->dirty.y2)
-		c->dirty = (struct rect){ 0, 0, 0, 0 };
+	if (size_pending) {
+		/*
+		 * The size goes alone, as the update's last (only)
+		 * rectangle, as RFB says it must: the client then asks for
+		 * the new screen, all of which is news.  (The Mac's Screen
+		 * Sharing reset the connection when screen contents followed
+		 * the size in the same update.)
+		 */
+		r = (struct rect){ 0, 0, 0, 0 };
+		c->dirty = (struct rect){ 0, 0, w, h };
+	} else {
+		rect_clip(&c->requested, &(struct rect){ 0, 0, w, h });
+		r = c->dirty;
+		rect_clip(&r, &c->requested);
+		/* what is outside the requested area stays dirty for later */
+		if (r.x1 == c->dirty.x1 && r.y1 == c->dirty.y1 &&
+		    r.x2 == c->dirty.x2 && r.y2 == c->dirty.y2)
+			c->dirty = (struct rect){ 0, 0, 0, 0 };
+	}
 	pthread_mutex_unlock(&lock);
 	if (rect_empty(&r) && !size_pending)
 		return 0;

@@ -34,6 +34,8 @@ struct vnc_event {
 #define VNC_MIN_HEIGHT	200
 #define VNC_MAX_WIDTH	8192
 #define VNC_MAX_HEIGHT	8192
+/* the largest cursor shape */
+#define VNC_CURSOR_MAX	128
 
 /*
  * Listen on addr:port (addr NULL: 127.0.0.1) for VNC clients of a screen
@@ -54,5 +56,12 @@ extern void vnc_user_damage(int x, int y, int w, int h);
 extern void vnc_user_resize(int width, int height);
 /* the display was switched off (1) or on (0): clients see black when off */
 extern void vnc_user_blank(int blank);
+/*
+ * The cursor's shape is w x h pixels of premultiplied ARGB8888 (copied),
+ * with its hotspot at hot_x, hot_y; w or h 0: no cursor.  Clients that
+ * take the Cursor pseudo-encoding draw it where their pointer is.
+ */
+extern void vnc_user_cursor(const unsigned int *argb, int w, int h,
+			    int hot_x, int hot_y);
 
 #endif

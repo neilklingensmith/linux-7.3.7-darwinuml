@@ -12,7 +12,9 @@
  * UML's (SIGALRM, SIGIO, ...) go to the kernel's.
  *
  * Encoding: Raw only, in whatever true-colour pixel format the client
- * asks for.  Authentication: none, or VNC authentication (DES, from
+ * asks for.  Cursor: when the kernel gives one (vnc_user_cursor(), from a
+ * display with a cursor plane), clients that take the Cursor
+ * pseudo-encoding get its shape and draw it themselves; others see none.  Authentication: none, or VNC authentication (DES, from
  * CommonCrypto) when a password is set.
  *
  * Size: when the kernel changes the screen's size (vnc_user_resize()),
@@ -54,6 +56,7 @@
 /* pseudo-encodings */
 #define ENC_DESKTOP_SIZE		(-223)
 #define ENC_EXTENDED_DESKTOP_SIZE	(-308)
+#define ENC_CURSOR			(-239)
 
 /* ExtendedDesktopSize reasons and results */
 #define EDS_SERVER	0	/* the server changed the size */
@@ -87,6 +90,8 @@ struct client {
 	bool size_pending;	/* tell it the size */
 	int size_reason, size_status;	/* ExtendedDesktopSize's */
 	bool gone;		/* cannot follow a size change: disconnect */
+	bool cursor_enc;	/* takes the Cursor pseudo-encoding */
+	bool cursor_pending;	/* send it the cursor */
 	/* the rest is the client thread's own */
 	uint64_t resize_deadline;	/* its SetDesktopSize waits until */
 	struct pixfmt pf;
@@ -97,12 +102,17 @@ struct client {
 	int buttons;
 	unsigned char *out;	/* encoding buffer */
 	size_t out_size;
+	unsigned char *cbuf;	/* the cursor, encoded */
+	size_t cbuf_size;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct client *clients[MAX_CLIENTS];
 static uint32_t *screen;	/* room for VNC_MAX_WIDTH x VNC_MAX_HEIGHT */
 static int width, height;	/* written under lock */
+/* the cursor (under lock): ARGB8888, premultiplied; none if cur_w is 0 */
+static uint32_t cur_pix[VNC_CURSOR_MAX * VNC_CURSOR_MAX];
+static int cur_w, cur_h, cur_hot_x, cur_hot_y;
 static struct client *resizer;	/* whose SetDesktopSize waits (under lock) */
 static int listen_sock = -1;
 static int event_fd = -1;		/* write end of the event pipe */
@@ -391,6 +401,31 @@ static void size_news(struct client *c, int reason, int status)
 	wake(c);
 }
 
+void vnc_user_cursor(const unsigned int *argb, int w, int h, int hot_x,
+		     int hot_y)
+{
+	int i;
+
+	if (w <= 0 || h <= 0 || w > VNC_CURSOR_MAX || h > VNC_CURSOR_MAX)
+		w = h = 0;
+	pthread_mutex_lock(&lock);
+	cur_w = w;
+	cur_h = h;
+	cur_hot_x = hot_x < 0 ? 0 : hot_x >= w ? w - 1 : hot_x;
+	cur_hot_y = hot_y < 0 ? 0 : hot_y >= h ? h - 1 : hot_y;
+	if (w)
+		memcpy(cur_pix, argb, (size_t)w * h * 4);
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		struct client *c = clients[i];
+
+		if (c && c->cursor_enc) {
+			c->cursor_pending = true;
+			wake(c);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 void vnc_user_resize(int w, int h)
 {
 	int i;
@@ -431,11 +466,82 @@ static unsigned int scale(unsigned int v, unsigned int max)
  * pixel format.  The kernel may resize the screen meanwhile: the buffer
  * stays big enough, and clients get the new size and contents next.
  */
+/* one XRGB8888 pixel in the client's format */
+static unsigned char *put_pixel(const struct pixfmt *pf, uint32_t p,
+				unsigned char *out)
+{
+	uint32_t v = scale((p >> 16) & 0xff, pf->rmax) << pf->rshift |
+		scale((p >> 8) & 0xff, pf->gmax) << pf->gshift |
+		scale(p & 0xff, pf->bmax) << pf->bshift;
+
+	switch (pf->bpp / 8) {
+	case 1:
+		*out++ = v;
+		break;
+	case 2:
+		if (pf->big_endian) {
+			*out++ = v >> 8;
+			*out++ = v;
+		} else {
+			*out++ = v;
+			*out++ = v >> 8;
+		}
+		break;
+	default:
+		if (pf->big_endian) {
+			put32(out, v);
+		} else {
+			out[0] = v;
+			out[1] = v >> 8;
+			out[2] = v >> 16;
+			out[3] = v >> 24;
+		}
+		out += 4;
+	}
+	return out;
+}
+
+/*
+ * The cursor as a Cursor pseudo-rectangle: its hotspot, size, pixels in
+ * the client's format, then a bitmask of the visible ones (a row's bits
+ * from the most significant, rows padded to a byte).  No cursor is sent
+ * as a transparent one of a pixel.  Under lock.
+ */
+static size_t cursor_size(const struct client *c)
+{
+	int w = cur_w ? cur_w : 1, h = cur_w ? cur_h : 1;
+
+	return 12 + (size_t)w * h * (c->pf.bpp / 8) + (size_t)(w + 7) / 8 * h;
+}
+
+static unsigned char *put_cursor(struct client *c, unsigned char *p)
+{
+	int w = cur_w ? cur_w : 1, h = cur_w ? cur_h : 1;
+	int x, y, mrow = (w + 7) / 8;
+	unsigned char *mask;
+
+	put16(p, cur_w ? cur_hot_x : 0);
+	put16(p + 2, cur_w ? cur_hot_y : 0);
+	put16(p + 4, w);
+	put16(p + 6, h);
+	put32(p + 8, (uint32_t)ENC_CURSOR);
+	p += 12;
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+			p = put_pixel(&c->pf, cur_w ? cur_pix[y * w + x] : 0, p);
+	mask = p;
+	memset(mask, 0, (size_t)mrow * h);
+	for (y = 0; cur_w && y < h; y++)
+		for (x = 0; x < w; x++)
+			if (cur_pix[y * w + x] >> 24 >= 0x80)
+				mask[y * mrow + x / 8] |= 0x80 >> (x % 8);
+	return mask + (size_t)mrow * h;
+}
+
 static unsigned char *encode_raw(struct client *c, const struct rect *r,
 				 int stride, unsigned char *out)
 {
 	const struct pixfmt *pf = &c->pf;
-	int bytes = pf->bpp / 8;
 	int x, y;
 
 	for (y = r->y1; y < r->y2; y++) {
@@ -446,37 +552,8 @@ static unsigned char *encode_raw(struct client *c, const struct rect *r,
 			out += (r->x2 - r->x1) * 4;
 			continue;
 		}
-		for (x = r->x1; x < r->x2; x++) {
-			uint32_t p = row[x];
-			uint32_t v = scale((p >> 16) & 0xff, pf->rmax) << pf->rshift |
-				scale((p >> 8) & 0xff, pf->gmax) << pf->gshift |
-				scale(p & 0xff, pf->bmax) << pf->bshift;
-
-			switch (bytes) {
-			case 1:
-				*out++ = v;
-				break;
-			case 2:
-				if (pf->big_endian) {
-					*out++ = v >> 8;
-					*out++ = v;
-				} else {
-					*out++ = v;
-					*out++ = v >> 8;
-				}
-				break;
-			default:
-				if (pf->big_endian) {
-					put32(out, v);
-				} else {
-					out[0] = v;
-					out[1] = v >> 8;
-					out[2] = v >> 16;
-					out[3] = v >> 24;
-				}
-				out += 4;
-			}
-		}
+		for (x = r->x1; x < r->x2; x++)
+			out = put_pixel(pf, row[x], out);
 	}
 	return out;
 }
@@ -516,6 +593,7 @@ static int send_update(struct client *c)
 	size_t size;
 	unsigned char *p;
 	bool size_pending;
+	size_t clen = 0;
 	int w, h, reason, status, n;
 
 	pthread_mutex_lock(&lock);
@@ -547,12 +625,25 @@ static int send_update(struct client *c)
 		if (r.x1 == c->dirty.x1 && r.y1 == c->dirty.y1 &&
 		    r.x2 == c->dirty.x2 && r.y2 == c->dirty.y2)
 			c->dirty = (struct rect){ 0, 0, 0, 0 };
+		/* a new cursor goes with the next update that is not a size */
+		if (c->cursor_pending) {
+			size = cursor_size(c);
+			if (size > c->cbuf_size) {
+				free(c->cbuf);
+				c->cbuf = malloc(size);
+				c->cbuf_size = c->cbuf ? size : 0;
+			}
+			if (c->cbuf) {
+				clen = put_cursor(c, c->cbuf) - c->cbuf;
+				c->cursor_pending = false;
+			}
+		}
 	}
 	pthread_mutex_unlock(&lock);
-	if (rect_empty(&r) && !size_pending)
+	if (rect_empty(&r) && !size_pending && !clen)
 		return 0;
 
-	size = 4 + 32 + 12 +
+	size = 4 + 32 + clen + 12 +
 		(size_t)(r.x2 - r.x1) * (r.y2 - r.y1) * (c->pf.bpp / 8);
 	if (size > c->out_size) {
 		free(c->out);
@@ -568,6 +659,11 @@ static int send_update(struct client *c)
 	p += 4;
 	if (size_pending) {
 		p = put_size(c, p, w, h, reason, status);
+		n++;
+	}
+	if (clen) {
+		memcpy(p, c->cbuf, clen);
+		p += clen;
 		n++;
 	}
 	if (!rect_empty(&r)) {
@@ -641,7 +737,7 @@ static int handle_message(struct client *c)
 	case 2: {	/* SetEncodings: we send Raw, which all clients take */
 		unsigned int n;
 		unsigned char e[4];
-		bool ds = false, eds = false, mac = false;
+		bool ds = false, eds = false, cur = false, mac = false;
 		char list[256];
 		int len = 0;
 
@@ -655,6 +751,7 @@ static int handle_message(struct client *c)
 			enc = (int32_t)get32(e);
 			ds |= enc == ENC_DESKTOP_SIZE;
 			eds |= enc == ENC_EXTENDED_DESKTOP_SIZE;
+			cur |= enc == ENC_CURSOR;
 			/* Apple's own encodings: the Mac's Screen Sharing */
 			mac |= enc == 1002 || enc == 1011;
 			if (len < (int)sizeof(list) - 16)
@@ -671,6 +768,8 @@ static int handle_message(struct client *c)
 		if (eds && !c->ext_desktop_size)
 			size_news(c, EDS_SERVER, EDS_OK);
 		c->ext_desktop_size = eds;
+		c->cursor_pending = cur && (cur_w || c->cursor_enc);
+		c->cursor_enc = cur;
 		pthread_mutex_unlock(&lock);
 		return 0;
 	}
@@ -885,6 +984,7 @@ out:
 	close(c->wake[0]);
 	close(c->wake[1]);
 	free(c->out);
+	free(c->cbuf);
 	free(c);
 	return NULL;
 }

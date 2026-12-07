@@ -19,6 +19,8 @@ enum {
 /* the syscall number register for a restart: x8 */
 #define PT_REGS_ORIG_SYSCALL(r)	PT_REGS_X(r, 8)
 #define PT_REGS_SET_SYSCALL_RETURN(r, res) (PT_REGS_X(r, 0) = (res))
+/* syscall_rollback(): x0 back to the first argument (arm64's rollback) */
+#define PT_REGS_SYSCALL_ROLLBACK(r) (PT_REGS_X(r, 0) = PT_REGS_ORIG_X0(r))
 #define PT_FIX_EXEC_STACK(sp) do ; while (0)
 
 #define profile_pc(regs) PT_REGS_IP(regs)

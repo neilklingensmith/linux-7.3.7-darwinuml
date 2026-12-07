@@ -29,7 +29,14 @@ static inline void syscall_set_nr(struct task_struct *task, struct pt_regs *regs
 static inline void syscall_rollback(struct task_struct *task,
 				    struct pt_regs *regs)
 {
-	/* do nothing */
+#ifdef PT_REGS_SYSCALL_ROLLBACK
+	/*
+	 * Undo what syscall entry did to the registers (arm64: x0 holds the
+	 * default return value -ENOSYS), so that a seccomp SIGSYS handler
+	 * sees the call's own arguments, as on the architecture itself.
+	 */
+	PT_REGS_SYSCALL_ROLLBACK(regs);
+#endif
 }
 
 static inline long syscall_get_error(struct task_struct *task,

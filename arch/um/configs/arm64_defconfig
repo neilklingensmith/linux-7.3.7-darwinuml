@@ -65,6 +65,10 @@ CONFIG_UML_VNC=y
 CONFIG_UML_VIRTIO_GPU=y
 # a directory of the host, mounted with mount -t hostfs
 CONFIG_HOSTFS=y
+# disk images as block devices (mount -o loop), and XFS
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_XFS_FS=y
+CONFIG_XFS_POSIX_ACL=y
 # CONFIG_DRM_FBDEV_EMULATION is not set
 CONFIG_UML_NET_VECTOR=y
 # CONFIG_UML_RANDOM is not set

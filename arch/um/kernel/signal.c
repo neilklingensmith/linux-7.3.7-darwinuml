@@ -89,6 +89,10 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 #endif
 		err = setup_signal_stack_si(sp, ksig, regs, oldset);
 
+	if (err)
+		pr_warn_ratelimited("%s[%d] (tgid %d): no room for signal %d's frame below sp %lx (err %d): killed\n",
+				    current->comm, task_pid_nr(current),
+				    task_tgid_nr(current), ksig->sig, sp, err);
 	signal_setup_done(err, ksig, singlestep);
 }
 

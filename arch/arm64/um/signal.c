@@ -9,6 +9,7 @@
 #include <linux/ptrace.h>
 #include <linux/syscalls.h>
 #include <linux/uaccess.h>
+#include <linux/mm.h>
 #include <asm/ucontext.h>
 #include <asm/sigcontext.h>
 #include <asm/unistd.h>
@@ -130,21 +131,45 @@ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
 	return 0;
 }
 
+/* why a sigreturn failed: the frame and what is mapped there */
+static void sigreturn_report(const char *step, unsigned long sp,
+			     unsigned long lr)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+
+	if (!printk_ratelimit())
+		return;
+	mmap_read_lock(mm);
+	vma = vma_lookup(mm, sp);
+	pr_warn("%s[%d] (tgid %d) cpu %d: rt_sigreturn failed (%s): sp %lx lr %lx; vma %lx-%lx flags %lx\n",
+		current->comm, task_pid_nr(current), task_tgid_nr(current),
+		smp_processor_id(), step, sp, lr,
+		vma ? vma->vm_start : 0, vma ? vma->vm_end : 0,
+		vma ? vma->vm_flags : 0);
+	mmap_read_unlock(mm);
+}
+
 SYSCALL_DEFINE0(rt_sigreturn)
 {
 	struct pt_regs *regs = &current->thread.regs;
-	struct rt_sigframe __user *frame =
-		(struct rt_sigframe __user *)PT_REGS_SP(regs);
+	unsigned long sp = PT_REGS_SP(regs), lr = regs->regs.gp[HOST_LR];
+	struct rt_sigframe __user *frame = (struct rt_sigframe __user *)sp;
+	const char *step;
 	sigset_t set;
 
+	step = "frame out of range";
 	if (!access_ok(frame, sizeof(*frame)))
 		goto segfault;
+	step = "reading the signal mask";
 	if (copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)))
 		goto segfault;
 	set_current_blocked(&set);
 
+	step = "reading the registers";
 	if (copy_sc_from_user(regs, &frame->uc.uc_mcontext))
 		goto segfault;
+	step = "restoring the alternate stack";
 	if (restore_altstack(&frame->uc.uc_stack))
 		goto segfault;
 
@@ -153,6 +178,7 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	return PT_REGS_SYSCALL_RET(regs);
 
 segfault:
+	sigreturn_report(step, sp, lr);
 	force_sig(SIGSEGV);
 	return 0;
 }

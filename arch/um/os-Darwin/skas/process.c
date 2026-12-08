@@ -196,6 +196,41 @@ static void stubs_unlock_irqrestore(int flags)
 
 enum { RECV_TIMEOUT, RECV_EXC, RECV_WAKE, RECV_DEAD };
 
+/* debugging: a stub thread's recent history, printed on an anomaly */
+enum { H_REPLY = 1, H_EXC, H_WAKE, H_SUSPEND, H_SETPARK, H_RESUME, H_TLS,
+       H_RUN, H_RUNEND, H_PREEMPT_EXC };
+static const char *const h_names[] = { "?", "reply", "exc", "wake",
+	"suspend", "set-park", "resume", "tls", "run", "run-end",
+	"preempt-exc" };
+static unsigned int h_seq;
+
+static void sth_log(struct um_sthread *t, int op, unsigned long long pc)
+{
+	struct um_shist *h = &t->hist[t->hpos++ % 32];
+
+	h->op = op;
+	h->cpu = um_this_cpu();
+	h->pid = get_current_pid();
+	h->seq = __atomic_add_fetch(&h_seq, 1, __ATOMIC_RELAXED);
+	h->pc = pc;
+}
+
+static void sth_dump(struct um_sthread *t, const char *why)
+{
+	unsigned int i, n = t->hpos;
+
+	printk(UM_KERN_ERR "stub %d thread for cpu %ld: %s (cpu %d, task %d, owner %d)\n",
+	       t->stub->pid, (long)(t - t->stub->th), why, um_this_cpu(),
+	       get_current_pid(), t->owner);
+	for (i = n > 32 ? n - 32 : 0; i < n; i++) {
+		struct um_shist *h = &t->hist[i % 32];
+
+		printk(UM_KERN_ERR "  #%u %s cpu %d task %d pc 0x%llx\n", h->seq,
+		       h->op < sizeof(h_names) / sizeof(h_names[0]) ?
+		       h_names[h->op] : "?", h->cpu, h->pid, h->pc);
+	}
+}
+
 /* Wait for the next message on the stub's port (timeout_ms < 0: forever) */
 static int stub_recv(struct um_sthread *t, int timeout_ms)
 {
@@ -219,6 +254,21 @@ static int stub_recv(struct um_sthread *t, int timeout_ms)
 
 		switch (this_rcv.head.msgh_id) {
 		case EXC_REQUEST_ID:
+			if (t->thread != MACH_PORT_NULL &&
+			    this_rcv.exc.thread.name != t->thread) {
+				int i, who = -1;
+
+				for (i = 0; i < CONFIG_NR_CPUS; i++)
+					if (t->stub->th[i].thread == this_rcv.exc.thread.name)
+						who = i;
+				printk(UM_KERN_ERR "stub %d: exception %d at 0x%llx on cpu %ld's port from cpu %d's thread\n",
+				       t->stub->pid, this_rcv.exc.exception,
+				       ((arm_thread_state64_t *)this_rcv.exc.state)->__pc,
+				       (long)(t - t->stub->th), who);
+				sth_dump(t, "foreign exception");
+				if (who >= 0)
+					sth_dump(&t->stub->th[who], "its thread");
+			}
 			/* keep one send right to each */
 			if (t->stub->task == MACH_PORT_NULL)
 				t->stub->task = this_rcv.exc.task.name;
@@ -235,8 +285,11 @@ static int stub_recv(struct um_sthread *t, int timeout_ms)
 			this_last.code[0] = this_rcv.exc.code[0];
 			this_last.code[1] = this_rcv.exc.code[1];
 			memcpy(&this_last.state, this_rcv.exc.state, sizeof(this_last.state));
+			t->exc_pc = this_last.state.__pc;
+			sth_log(t, H_EXC, this_last.state.__pc);
 			return RECV_EXC;
 		case UM_WAKE_ID:
+			sth_log(t, H_WAKE, 0);
 			return RECV_WAKE;
 		case MACH_NOTIFY_DEAD_NAME:
 			mach_port_deallocate(mach_task_self(),
@@ -276,6 +329,9 @@ static int stub_reply(struct um_sthread *t, arm_thread_state64_t *st)
 	m.flavor = ARM_THREAD_STATE64;
 	m.state_count = ARM_THREAD_STATE64_COUNT;
 	memcpy(m.state, st, sizeof(*st));
+	sth_log(t, H_REPLY, st->__pc);
+	if (t->reply == MACH_PORT_NULL)
+		sth_dump(t, "reply with no exception pending");
 	t->reply = MACH_PORT_NULL;
 	kr = mach_msg(&m.head, MACH_SEND_MSG, sizeof(m), 0, MACH_PORT_NULL,
 		      MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
@@ -381,6 +437,7 @@ static int stub_run_tls_tramp(struct um_sthread *t, unsigned long tls)
 	memset(&st, 0, sizeof(st));
 	st.__pc = STUB_TLS_TRAMP;
 	st.__x[0] = tls;
+	sth_log(t, H_TLS, tls);
 	if (stub_reply(t, &st) || stub_recv_exc(t, -1) != RECV_EXC)
 		return -EINVAL;
 	if (this_last.type != EXC_BREAKPOINT ||
@@ -483,8 +540,11 @@ static int stub_preempt(struct um_sthread *t, struct uml_pt_regs *regs)
 	arm_thread_state64_t st;
 	mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
 	kern_return_t kr;
-	int ret, tries;
+	int ret, tries, slow_noted = 0;
+	uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
+suspend:
+	sth_log(t, H_SUSPEND, 0);
 	kr = thread_suspend(t->thread);
 	if (kr != KERN_SUCCESS) {
 		printk(UM_KERN_ERR "stub %d: thread_suspend: %s\n", t->stub->pid,
@@ -518,11 +578,27 @@ static int stub_preempt(struct um_sthread *t, struct uml_pt_regs *regs)
 		/* suspended threads show as waiting */
 		if (info.run_state != TH_STATE_RUNNING)
 			break;
-		if (tries == 10000) {
-			printk(UM_KERN_ERR "stub %d: does not stop (run state "
-			       "%d)\n", t->stub->pid, info.run_state);
-			thread_resume(t->thread);
-			return RECV_DEAD;
+		/*
+		 * A busy Mac can keep a suspended thread on its way off the
+		 * CPU (in a page fault, say) for a while: wait by time, not
+		 * by a number of yields, before giving the process up.
+		 */
+		if (tries > 0 && (tries & 255) == 0) {
+			uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+
+			if (ns > 5000000000ULL) {
+				printk(UM_KERN_ERR "stub %d: does not stop in %llu ms "
+				       "(run state %d, %d tries)\n", t->stub->pid,
+				       (unsigned long long) ns / 1000000,
+				       info.run_state, tries);
+				thread_resume(t->thread);
+				return RECV_DEAD;
+			}
+			if (ns > 50000000ULL && !slow_noted) {
+				slow_noted = 1;
+				printk(UM_KERN_WARNING "stub %d: slow to stop (%llu ms so far)\n",
+				       t->stub->pid, (unsigned long long) ns / 1000000);
+			}
 		}
 		swtch_pri(0);
 	}
@@ -537,8 +613,36 @@ static int stub_preempt(struct um_sthread *t, struct uml_pt_regs *regs)
 		thread_resume(t->thread);
 		return RECV_DEAD;
 	}
+
+	/*
+	 * Still where it raised the exception we last answered: it may not
+	 * have taken our reply yet, and a thread that has not shows the
+	 * state from before the reply (a park or the TLS trampoline's end,
+	 * with their registers), not the process's.  Let it take the reply
+	 * and stop it again.  (A thread that took it and came back to the
+	 * same place only costs another round.)
+	 */
+	if (st.__pc == t->exc_pc) {
+		static int noted;
+
+		if (noted < 5) {
+			noted++;
+			printk(UM_KERN_INFO "stub %d: preempted before taking our reply (at 0x%llx): again\n",
+			       t->stub->pid, st.__pc);
+		}
+		sth_log(t, H_RESUME, st.__pc);
+		thread_resume(t->thread);
+		if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start > 5000000000ULL) {
+			printk(UM_KERN_ERR "stub %d: does not leave 0x%llx\n",
+			       t->stub->pid, st.__pc);
+			return RECV_DEAD;
+		}
+		swtch_pri(0);
+		goto suspend;
+	}
 	state_to_regs(&st, regs);
 
+	sth_log(t, H_SETPARK, st.__pc);
 	st.__pc = STUB_PARK;
 	kr = th_set_state(t->thread, ARM_THREAD_STATE64,
 			      (thread_state_t) &st, ARM_THREAD_STATE64_COUNT);
@@ -555,8 +659,10 @@ static int stub_preempt(struct um_sthread *t, struct uml_pt_regs *regs)
 	 * when we looked above) comes first, with the state from before the
 	 * park: handle it as usual.  The reply to it sets the whole state.
 	 */
-	if (this_last.state.__pc != STUB_PARK)
+	if (this_last.state.__pc != STUB_PARK) {
+		sth_log(t, H_PREEMPT_EXC, this_last.state.__pc);
 		return RECV_EXC;
+	}
 	return RECV_WAKE;
 }
 
@@ -730,6 +836,12 @@ again:
 	}
 	if (ret != RECV_EXC)
 		return stub_dead(t, "waiting", ret);
+
+	/* one of the stub page's own traps, taken for the process's */
+	if (this_last.state.__pc == STUB_PARK ||
+	    this_last.state.__pc == STUB_TLS_TRAMP_END ||
+	    this_last.state.__pc == STUB_THREAD_STARTED)
+		sth_dump(t, "stub-internal exception as the process's");
 
 	state_to_regs(&this_last.state, regs);
 	if (get_fp(t, regs) != KERN_SUCCESS)
@@ -1265,8 +1377,11 @@ void userspace(struct uml_pt_regs *regs)
 		struct um_stub *s = mm_id->host;
 		struct um_sthread *t;
 
-		if (mm_id->pid < 0 || !s)
+		if (mm_id->pid < 0 || !s) {
+			printk(UM_KERN_ERR "%s: task %d's address space has no stub (pid %d, stub %p): killed\n",
+			       __func__, get_current_pid(), mm_id->pid, s);
 			fatal_sigsegv();
+		}
 
 		/*
 		 * No turnstile: CPUs running threads of the process each use
@@ -1275,8 +1390,11 @@ void userspace(struct uml_pt_regs *regs)
 		 */
 		cpu = um_this_cpu();
 		t = &s->th[cpu];
-		if (!t->thread && sthread_start(s, t))
+		if (!t->thread && (ret = sthread_start(s, t))) {
+			printk(UM_KERN_ERR "%s: stub %d: no thread for CPU %d (%d): killed\n",
+			       __func__, s->pid, cpu, ret);
 			fatal_sigsegv();
+		}
 
 		/*
 		 * Sync, then announce that the process runs here, for TLB
@@ -1297,7 +1415,14 @@ void userspace(struct uml_pt_regs *regs)
 				 (++run_seq[cpu] << 8) | (cpu + 1),
 				 __ATOMIC_SEQ_CST);
 
+		if (__atomic_exchange_n(&t->owner, cpu + 1, __ATOMIC_SEQ_CST))
+			sth_dump(t, "already in use");
+		sth_log(t, H_RUN, regs->gp[HOST_PC]);
 		ret = stub_run(t, regs, &ev, &mm_id->sync_req, synced);
+		sth_log(t, H_RUNEND, regs->gp[HOST_PC]);
+		if (um_this_cpu() != cpu)
+			sth_dump(t, "CPU changed during the run");
+		__atomic_store_n(&t->owner, 0, __ATOMIC_SEQ_CST);
 
 		__atomic_store_n(&mm_id->running[cpu], 0, __ATOMIC_SEQ_CST);
 

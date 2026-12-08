@@ -25,7 +25,18 @@ struct um_sthread {
 	mach_port_t port;	/* its exception port: receive + send right */
 	mach_port_t reply;	/* send-once right: the thread waits on it */
 	unsigned long tls;	/* tpidrro_el0 last given to the thread */
+	/* where the thread raised the exception we last received */
+	unsigned long long exc_pc;
 	struct um_stub *stub;
+	/* debugging: the CPU using it (+1), and what was done with it */
+	int owner;
+	unsigned int hpos;
+	struct um_shist {
+		unsigned char op, cpu;
+		unsigned short pid;
+		unsigned int seq;
+		unsigned long long pc;
+	} hist[32];
 };
 
 struct um_stub {

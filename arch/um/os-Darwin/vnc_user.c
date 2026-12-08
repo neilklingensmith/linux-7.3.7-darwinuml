@@ -380,8 +380,17 @@ void vnc_user_damage(int x, int y, int w, int h)
 
 void vnc_user_blank(int blank)
 {
+	static int on;
 	int w, h;
 
+	/*
+	 * Say when the guest first shows something (its compositor set a
+	 * mode): a launcher waits for this before it opens a viewer.
+	 */
+	if (on != !blank) {
+		on = !blank;
+		note("display %s\n", on ? "on" : "off");
+	}
 	if (!blank)
 		return;	/* the kernel redraws everything when it switches on */
 	pthread_mutex_lock(&lock);

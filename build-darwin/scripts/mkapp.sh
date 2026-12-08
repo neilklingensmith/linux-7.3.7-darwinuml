@@ -27,6 +27,13 @@ sed -e "s|@VERSION@|${version#v}|" -e "s|@BUILD@|$build|" -e "s|@SOURCE@|$source
 	"$SRC/Info.plist" > "$TMP/Contents/Info.plist"
 printf 'APPL????' > "$TMP/Contents/PkgInfo"
 
+# the icon, drawn by mkicon.swift at every size
+swiftc -O -o "$B/mkicon" "$SRC/icon/mkicon.swift"
+rm -rf "$B/AppIcon.iconset"
+"$B/mkicon" "$B/AppIcon.iconset"
+iconutil -c icns "$B/AppIcon.iconset" -o "$TMP/Contents/Resources/AppIcon.icns"
+rm -rf "$B/AppIcon.iconset" "$B/mkicon"
+
 cp "$B/linux" "$B/gvproxy" "$TMP/Contents/Helpers/"
 cp "$T/COPYING" "$TMP/Contents/Resources/COPYING-linux.txt"
 cat > "$TMP/Contents/Resources/NOTICE.txt" <<EOT

@@ -51,7 +51,8 @@ final class Machine: ObservableObject, Identifiable {
     private var gvproxy: Process?
     private var netDir: String?
     private var logFile: FileHandle?
-    private var stopDeadline: Task<Void, Never>?
+    /// open the display when the guest first switches it on
+    private var displayPending = false
 
     static let maxLog = 300_000
     static let macAddress = "5a:94:ef:e4:0c:ee"
@@ -207,14 +208,16 @@ final class Machine: ObservableObject, Identifiable {
         sshPort = ssh
         state = .running
 
-        // the display, once its server listens
+        // the display, once the guest shows something on it: the VNC
+        // server says "vnc: display on" when its compositor first sets a
+        // mode (a viewer that connects earlier, to a server with nothing on
+        // its screen, can fail); failing that, after 3 minutes if it listens
         if settings.openDisplay {
-            for _ in 0..<100 where state == .running {
-                if Self.canConnect(vnc) {
-                    openDisplay()
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 200_000_000)
+            displayPending = true
+            try? await Task.sleep(nanoseconds: 180_000_000_000)
+            if displayPending && state == .running && Self.canConnect(vnc) {
+                displayPending = false
+                openDisplay()
             }
         }
     }
@@ -249,6 +252,7 @@ final class Machine: ObservableObject, Identifiable {
     }
 
     private func cleanUp() {
+        displayPending = false
         if let gv = gvproxy, gv.isRunning { gv.terminate() }
         gvproxy = nil
         linux = nil
@@ -296,6 +300,11 @@ final class Machine: ObservableObject, Identifiable {
     private func append(_ text: String, raw: Data? = nil) {
         try? logFile?.write(contentsOf: raw ?? Data(text.utf8))
         log += Self.clean(text)
+        // (the line may come in two reads: look at the console's end)
+        if displayPending && state == .running && log.suffix(200 + text.count).contains("vnc: display on") {
+            displayPending = false
+            openDisplay()
+        }
         if log.count > Self.maxLog {
             log = String(log.suffix(Self.maxLog * 3 / 4))
         }

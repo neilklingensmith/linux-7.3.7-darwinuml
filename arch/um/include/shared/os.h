@@ -279,6 +279,9 @@ extern void os_timer_disable(int cpu);
 extern long long os_persistent_clock_emulation(void);
 extern long long os_nsecs(void);
 extern long long os_slept_ns(void);
+/* SIGTERM as a power button: the read end of its pipe, then arm it */
+extern int os_power_button(void);
+extern void os_power_button_arm(void);
 
 /* skas/mem.c */
 int syscall_stub_flush(struct mm_id *mm_idp);

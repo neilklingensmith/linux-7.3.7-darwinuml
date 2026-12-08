@@ -619,6 +619,34 @@ static inline int arch_check_elf(struct elfhdr *ehdr, bool has_interp,
 
 #endif /* !CONFIG_ARCH_BINFMT_ELF_STATE */
 
+#ifdef CONFIG_UML_HOST_DARWIN
+/*
+ * UML on macOS: a process can map nothing below mmap_min_addr, raised to
+ * the host memory every stub keeps (macOS's 4 GiB __PAGEZERO, its shared
+ * region).  A position-dependent program (ET_EXEC) linked lower cannot
+ * run: refuse it here, with a reason, rather than kill it at its first
+ * mapping (root may map below mmap_min_addr, so the mmap would succeed).
+ */
+static int um_darwin_check_elf(const char *name, const struct elfhdr *ex,
+			       const struct elf_phdr *phdata)
+{
+	unsigned long lowest = ULONG_MAX;
+	int i;
+
+	if (!phdata || ex->e_type != ET_EXEC)
+		return 0;
+	for (i = 0; i < ex->e_phnum; i++)
+		if (phdata[i].p_type == PT_LOAD && phdata[i].p_vaddr < lowest)
+			lowest = phdata[i].p_vaddr;
+	if (lowest >= mmap_min_addr)
+		return 0;
+	pr_warn_ratelimited("%s[%d]: cannot run %s: not position-independent (linked at 0x%lx), and UML on macOS maps nothing below 0x%lx; rebuild it as PIE\n",
+			    current->comm, task_pid_nr(current), name, lowest,
+			    mmap_min_addr);
+	return -ENOEXEC;
+}
+#endif
+
 static inline int make_prot(u32 p_flags, struct arch_elf_state *arch_state,
 			    bool has_interp, bool is_interp)
 {
@@ -1005,6 +1033,14 @@ out_free_interp:
 				&arch_state);
 	if (retval)
 		goto out_free_dentry;
+#ifdef CONFIG_UML_HOST_DARWIN
+	retval = um_darwin_check_elf(bprm->filename, elf_ex, elf_phdata);
+	if (!retval && interpreter)
+		retval = um_darwin_check_elf("its interpreter", interp_elf_ex,
+					     interp_elf_phdata);
+	if (retval)
+		goto out_free_dentry;
+#endif
 
 	/* Flush all traces of the currently running executable */
 	retval = begin_new_exec(bprm);

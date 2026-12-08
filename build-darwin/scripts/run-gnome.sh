@@ -30,6 +30,14 @@
 #   FWD=...          "HOSTPORT:GUESTPORT ..." TCP ports of the Mac's
 #                    localhost forwarded to the guest; default "2222:22"
 #                    with VNC, "3389:3389 2222:22" without
+#   SHARE=           a directory of the Mac shared with the guest (hostfs):
+#                    mounted at SHAREMNT when the guest boots (systemd),
+#                    live both ways; empty: none
+#   SHAREMNT=/mnt/host  where the guest mounts it
+#   SHAREUID=1000    the guest user its files show as belonging to (the
+#                    group: the same number); empty: the Mac's own owner
+#                    numbers.  Either way the Mac decides what may be done,
+#                    as the user running UML.
 #   CMDLINE=         more kernel arguments
 #   LINUX=./linux    the UML program;  GVPROXY=./gvproxy
 #   MAC=5a:94:ef:e4:0c:ee  vec0's MAC (gvproxy leases it 192.168.127.2)
@@ -56,7 +64,7 @@
 # The UML console has a login prompt (root's password: ROOT_PASS in
 # gnome-files.sh); "poweroff" there, as root, shuts down.
 
-KEYS="MEM NCPUS IMG VNC VNCSIZE VNCPASS FWD CMDLINE LINUX GVPROXY MAC WATCH"
+KEYS="MEM NCPUS IMG VNC VNCSIZE VNCPASS FWD SHARE SHAREMNT SHAREUID CMDLINE LINUX GVPROXY MAC WATCH"
 B=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 me=$(basename "$0")
 
@@ -127,6 +135,9 @@ def VNC ''
 def VNCSIZE 1280x800
 def VNCPASS gnome
 if [ -n "$VNC" ]; then def FWD "2222:22"; else def FWD "3389:3389 2222:22"; fi
+def SHARE ''
+def SHAREMNT /mnt/host
+def SHAREUID 1000
 def CMDLINE ''
 def LINUX ./linux
 def GVPROXY ./gvproxy
@@ -148,11 +159,19 @@ for f in $FWD; do
 done
 [[ $MAC =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || bad MAC "$MAC" "not a MAC address"
 [[ $WATCH =~ ^[01]$ ]] || bad WATCH "$WATCH" "not 0 or 1"
+if [ -n "$SHARE" ]; then
+	[[ $SHAREMNT =~ ^/[A-Za-z0-9._/-]*$ ]] ||
+		bad SHAREMNT "$SHAREMNT" "not a guest path of letters, digits and ._/-"
+	[[ $SHAREUID =~ ^[0-9]*$ ]] || bad SHAREUID "$SHAREUID" "not a number"
+fi
 
 cd "$B" || exit 1
 [ -x "$LINUX" ] || die "no $B/$LINUX: build it (arch/um/os-Darwin/README)"
 [ -x "$GVPROXY" ] || die "no $B/$GVPROXY: run scripts/build-gvproxy.sh"
 [ -f "$IMG" ] || die "no image $B/$IMG: run scripts/mkgnome.sh"
+if [ -n "$SHARE" ]; then
+	SHARE=$(cd "$SHARE" 2>/dev/null && pwd -P) || die "SHARE: no directory $SHARE"
+fi
 
 # the linux command line; the gvproxy socket is filled in below
 set -- mem="$MEM" ncpus="$NCPUS" ubd0="$IMG" root=/dev/ubda \
@@ -200,6 +219,17 @@ for f in $FWD; do
 done
 [ -n "$VNC" ] && echo "$me: display: open vnc://localhost:$VNC (password $VNCPASS)" >&2
 
+# the shared directory: through a link in $D, so that its name, whatever
+# it is (spaces, commas), never reaches the kernel's command line; the
+# guest's systemd mounts it (systemd.mount-extra)
+share=()
+if [ -n "$SHARE" ]; then
+	ln -s "$SHARE" "$D/share"
+	opts=nofail${SHAREUID:+,uid=$SHAREUID,gid=$SHAREUID}
+	share=("hostfs=$D/share" "systemd.mount-extra=none:$SHAREMNT:hostfs:$opts")
+	echo "$me: sharing $SHARE at the guest's $SHAREMNT" >&2
+fi
+
 # the hang watcher: finds this UML by its gvproxy socket (unique to this
 # run), and checks the guest's sshd through the port forwarded to 22
 if [ "$WATCH" = 1 ]; then
@@ -217,7 +247,7 @@ fi
 # changes, Ctrl-C on a hung boot).  Otherwise it starts a session of its
 # own and the console's resize helper cannot take the terminal.
 [ -t 0 ] && set -m
-"$LINUX" "$@" vec0:transport=unixgram,dst="$D/net.sock",mac="$MAC"
+"$LINUX" "$@" ${share[@]+"${share[@]}"} vec0:transport=unixgram,dst="$D/net.sock",mac="$MAC"
 rc=$?
 if [ "$WATCH" = 1 ]; then
 	how="exit status $rc"

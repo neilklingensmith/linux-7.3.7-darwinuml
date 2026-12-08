@@ -21,7 +21,11 @@ final class Library: ObservableObject {
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.key),
            let saved = try? JSONDecoder().decode([Saved].self, from: data) {
+            var seen = Set<String>()
             for s in saved {
+                // the first of entries for the same file wins
+                let real = URL(fileURLWithPath: s.path).resolvingSymlinksInPath().path
+                guard seen.insert(real).inserted else { continue }
                 adopt(Machine(url: URL(fileURLWithPath: s.path), settings: s.settings))
             }
         }
@@ -50,8 +54,11 @@ final class Library: ObservableObject {
 
     @discardableResult
     func add(_ url: URL) -> Machine {
+        // one machine per image file, whatever path reaches it
+        // (/tmp and /private/tmp, links): compare the real paths
         let url = url.standardizedFileURL
-        if let m = machines.first(where: { $0.url == url }) {
+        let real = url.resolvingSymlinksInPath().path
+        if let m = machines.first(where: { $0.url.resolvingSymlinksInPath().path == real }) {
             selection = m.id
             return m
         }

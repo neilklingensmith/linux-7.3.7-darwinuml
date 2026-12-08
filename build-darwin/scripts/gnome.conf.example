@@ -20,6 +20,13 @@
 # (default "2222:22" with VNC, "3389:3389 2222:22" without)
 #FWD="2222:22"
 
+# a Mac directory shared with the guest, live both ways (hostfs), mounted
+# at SHAREMNT when it boots; its files show as the guest user SHAREUID's
+# (empty: the Mac's owner numbers)
+#SHARE="/Users/you/Shared with UML"
+#SHAREMNT=/mnt/host
+#SHAREUID=1000
+
 # more kernel arguments
 #CMDLINE=""
 

@@ -63,9 +63,10 @@ CONFIG_INPUT_EVDEV=y
 # a display over VNC (vnc=); no fbdev: UML has no VTs for a console on it
 CONFIG_UML_VNC=y
 CONFIG_UML_VIRTIO_GPU=y
+# a directory of the host, mounted with mount -t hostfs
+CONFIG_HOSTFS=y
 # CONFIG_DRM_FBDEV_EMULATION is not set
 CONFIG_UML_NET_VECTOR=y
-# CONFIG_HOSTFS is not set
 # CONFIG_UML_RANDOM is not set
 # CONFIG_VIRTIO_UML is not set
 # CONFIG_MODULES is not set

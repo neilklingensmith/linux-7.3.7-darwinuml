@@ -25,6 +25,13 @@
 
 struct hostfs_fs_info {
 	char *host_root_path;
+	/*
+	 * uid=, gid=: every file shows as this owner (-1: the host's), and
+	 * a chown to it is a no-op, as on other hosts' shared folders: the
+	 * host's own permission checks, as the user running UML, still
+	 * decide what can be done
+	 */
+	int uid, gid;
 };
 
 struct hostfs_inode_info {
@@ -87,7 +94,7 @@ __uml_setup("hostfs=", hostfs_args,
 "    is used to confine all hostfs mounts to within the specified directory\n"
 "    tree on the host.  If this isn't specified, then a user inside UML can\n"
 "    mount anything on the host that's accessible to the user that's running\n"
-"    it.\n"
+"    it (on macOS: cannot mount hostfs at all; hostfs=/ gives the whole host).\n"
 "    The only flag currently supported is 'append', which specifies that all\n"
 "    files opened by hostfs will be opened in append mode.\n\n"
 );
@@ -254,6 +261,10 @@ static int hostfs_show_options(struct seq_file *seq, struct dentry *root)
 
 	if (append)
 		seq_puts(seq, ",append");
+	if (fsi->uid >= 0)
+		seq_printf(seq, ",uid=%d", fsi->uid);
+	if (fsi->gid >= 0)
+		seq_printf(seq, ",gid=%d", fsi->gid);
 
 	return 0;
 }
@@ -499,9 +510,11 @@ static const struct address_space_operations hostfs_aops = {
 
 static int hostfs_inode_update(struct inode *ino, const struct hostfs_stat *st)
 {
+	struct hostfs_fs_info *fsi = ino->i_sb->s_fs_info;
+
 	set_nlink(ino, st->nlink);
-	i_uid_write(ino, st->uid);
-	i_gid_write(ino, st->gid);
+	i_uid_write(ino, fsi->uid >= 0 ? fsi->uid : st->uid);
+	i_gid_write(ino, fsi->gid >= 0 ? fsi->gid : st->gid);
 	inode_set_atime_to_ts(ino, (struct timespec64){
 			st->atime.tv_sec,
 			st->atime.tv_nsec,
@@ -805,6 +818,7 @@ static int hostfs_setattr(struct mnt_idmap *idmap,
 			  struct dentry *dentry, struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
+	struct hostfs_fs_info *fsi = inode->i_sb->s_fs_info;
 	struct hostfs_iattr attrs;
 	char *name;
 	int err;
@@ -826,10 +840,14 @@ static int hostfs_setattr(struct mnt_idmap *idmap,
 	if (attr->ia_valid & ATTR_UID) {
 		attrs.ia_valid |= HOSTFS_ATTR_UID;
 		attrs.ia_uid = from_kuid(&init_user_ns, attr->ia_uid);
+		if (fsi->uid >= 0 && attrs.ia_uid == fsi->uid)
+			attrs.ia_valid &= ~HOSTFS_ATTR_UID;
 	}
 	if (attr->ia_valid & ATTR_GID) {
 		attrs.ia_valid |= HOSTFS_ATTR_GID;
 		attrs.ia_gid = from_kgid(&init_user_ns, attr->ia_gid);
+		if (fsi->gid >= 0 && attrs.ia_gid == fsi->gid)
+			attrs.ia_valid &= ~HOSTFS_ATTR_GID;
 	}
 	if (attr->ia_valid & ATTR_SIZE) {
 		attrs.ia_valid |= HOSTFS_ATTR_SIZE;
@@ -968,10 +986,14 @@ static int hostfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 enum hostfs_parma {
 	Opt_hostfs,
+	Opt_uid,
+	Opt_gid,
 };
 
 static const struct fs_parameter_spec hostfs_param_specs[] = {
 	fsparam_string_empty("hostfs",		Opt_hostfs),
+	fsparam_u32("uid",			Opt_uid),
+	fsparam_u32("gid",			Opt_gid),
 	{}
 };
 
@@ -998,6 +1020,16 @@ static int hostfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		kfree(fsi->host_root_path);
 		fsi->host_root_path = tmp_root;
 		break;
+	case Opt_uid:
+		if (result.uint_32 > INT_MAX)
+			return -EINVAL;
+		fsi->uid = result.uint_32;
+		break;
+	case Opt_gid:
+		if (result.uint_32 > INT_MAX)
+			return -EINVAL;
+		fsi->gid = result.uint_32;
+		break;
 	}
 
 	return 0;
@@ -1006,11 +1038,36 @@ static int hostfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 static int hostfs_parse_monolithic(struct fs_context *fc, void *data)
 {
 	struct hostfs_fs_info *fsi = fc->s_fs_info;
-	char *tmp_root, *host_root = (char *)data;
+	char *tmp_root, *host_root = (char *)data, *opt;
+	unsigned int v;
 
 	/* NULL is printed as '(null)' by printf(): avoid that. */
 	if (host_root == NULL)
 		return 0;
+
+	/*
+	 * mount(2)'s data: the host directory, or comma-separated uid=,
+	 * gid= and the directory (a word without "=")
+	 */
+	if (strstr(host_root, "uid=") || strstr(host_root, "gid=")) {
+		char *dir = NULL;
+
+		while ((opt = strsep(&host_root, ","))) {
+			if (!strncmp(opt, "uid=", 4) || !strncmp(opt, "gid=", 4)) {
+				if (kstrtouint(opt + 4, 10, &v) || v > INT_MAX)
+					return -EINVAL;
+				if (opt[0] == 'u')
+					fsi->uid = v;
+				else
+					fsi->gid = v;
+			} else if (*opt) {
+				dir = opt;
+			}
+		}
+		host_root = dir;
+		if (!host_root)
+			return 0;
+	}
 
 	tmp_root = kasprintf(GFP_KERNEL, "%s%s", fsi->host_root_path, host_root);
 	if (!tmp_root)
@@ -1047,10 +1104,22 @@ static int hostfs_init_fs_context(struct fs_context *fc)
 {
 	struct hostfs_fs_info *fsi;
 
+	/*
+	 * On macOS, only with hostfs=DIR on the command line (hostfs=/ for
+	 * all of the host): otherwise any guest's root could mount whatever
+	 * the Mac's user can reach, on any machine booted from this kernel.
+	 */
+	if (IS_ENABLED(CONFIG_UML_HOST_DARWIN) && !root_ino[0]) {
+		pr_warn_once("hostfs: no host directory to share (hostfs=DIR on the command line)\n");
+		return -EPERM;
+	}
+
 	fsi = kzalloc_obj(*fsi);
 	if (!fsi)
 		return -ENOMEM;
 
+	fsi->uid = -1;
+	fsi->gid = -1;
 	fsi->host_root_path = kasprintf(GFP_KERNEL, "%s/", root_ino);
 	if (!fsi->host_root_path) {
 		kfree(fsi);

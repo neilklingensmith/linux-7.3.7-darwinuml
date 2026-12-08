@@ -210,12 +210,25 @@ systemd stops services and unmounts), and the process then exits 0.  A
 second SIGTERM ends it at once, as one always did; so does one sent
 before late boot, when there is no one to shut down yet.
 
+Shared folder: hostfs (CONFIG_HOSTFS; fs/hostfs/hostfs_darwin_user.c is
+its host half on macOS) mounts a Mac directory in the guest, live both
+ways: hostfs=DIR on the command line names it, and
+  mount -t hostfs none /mnt/host -o uid=1000,gid=1000
+mounts it (systemd.mount-extra=none:/mnt/host:hostfs:uid=1000,gid=1000
+on the command line has systemd do it at boot).  On macOS hostfs mounts
+nothing without hostfs=DIR, so that a guest's root reaches only what the
+Mac's user chose to share (hostfs=/ shares everything).  uid=, gid= show
+every file as that guest owner (otherwise the Mac's numbers, e.g. 501),
+and a chown to it does nothing; the Mac decides what may be done, as the
+user running UML.  run-gnome.sh: SHARE=DIR (SHAREMNT, SHAREUID); the app:
+Shared Folder in a machine's settings.
+
 App: build-darwin/scripts/mkapp.sh builds build-darwin/UML.app (and
 UML.zip): a launcher (app/, Swift) with linux and gvproxy in
 Contents/Helpers; disk images stay separate files, added in its window or
 opened from the Finder.  For each image it keeps settings (memory, CPUs,
-display size and password, ssh user, more port forwards, kernel
-arguments), starts gvproxy and linux as run-gnome.sh does (free ports,
+display size and password, ssh user, more port forwards, a shared
+folder, kernel arguments), starts gvproxy and linux as run-gnome.sh does (free ports,
 from 5901 for the display and 2222 for ssh; an image another process has
 open is refused), shows the console and keeps it in ~/Library/Logs/UML,
 opens the display in Screen Sharing and an ssh session in Terminal, and

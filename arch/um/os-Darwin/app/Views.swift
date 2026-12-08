@@ -177,6 +177,27 @@ struct SettingsForm: View {
                 TextField("Password", text: $machine.settings.vncPassword)
                 Toggle("Open when it starts", isOn: $machine.settings.openDisplay)
             }
+            Section("Shared Folder") {
+                HStack {
+                    Text(machine.settings.shareFolder.isEmpty
+                         ? "None" : (machine.settings.shareFolder as NSString).abbreviatingWithTildeInPath)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(machine.settings.shareFolder.isEmpty ? .secondary : .primary)
+                        .help(machine.settings.shareFolder)
+                    Spacer()
+                    Button("Choose…") { chooseShare() }
+                    if !machine.settings.shareFolder.isEmpty {
+                        Button("Clear") { machine.settings.shareFolder = "" }
+                    }
+                }
+                if !machine.settings.shareFolder.isEmpty {
+                    TextField("In the guest at", text: $machine.settings.shareMount)
+                    TextField("Files belong to uid", text: $machine.settings.shareUID,
+                              prompt: Text("the Mac's"))
+                        .help("The guest user the shared files show as belonging to (1000: the first user). The Mac still decides what may be done, as your user.")
+                }
+            }
             Section("Access") {
                 TextField("ssh user", text: $machine.settings.sshUser,
                           prompt: Text("your Mac user name"))
@@ -188,6 +209,19 @@ struct SettingsForm: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func chooseShare() {
+        let panel = NSOpenPanel()
+        panel.title = "Share a folder with \(machine.name)"
+        panel.message = "The guest sees it, and can change it, while it runs."
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Share"
+        if panel.runModal() == .OK, let u = panel.url {
+            machine.settings.shareFolder = u.path
+        }
     }
 
     private var size: Binding<String> {

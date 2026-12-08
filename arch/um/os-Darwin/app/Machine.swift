@@ -20,6 +20,32 @@ struct MachineSettings: Codable, Equatable {
     /// more arguments for the kernel's command line
     var extraArgs = ""
     var openDisplay = true
+    /// a Mac directory shared with the guest (hostfs), "" for none
+    var shareFolder = ""
+    /// where the guest mounts it
+    var shareMount = "/mnt/host"
+    /// the guest user its files show as belonging to ("" the Mac's numbers)
+    var shareUID = "1000"
+
+    init() {}
+
+    /// settings saved by an older version lack the newer keys: defaults
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MachineSettings()
+        memoryGB = try c.decodeIfPresent(Int.self, forKey: .memoryGB) ?? d.memoryGB
+        cpus = try c.decodeIfPresent(Int.self, forKey: .cpus) ?? d.cpus
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? d.width
+        height = try c.decodeIfPresent(Int.self, forKey: .height) ?? d.height
+        vncPassword = try c.decodeIfPresent(String.self, forKey: .vncPassword) ?? d.vncPassword
+        sshUser = try c.decodeIfPresent(String.self, forKey: .sshUser) ?? d.sshUser
+        forwards = try c.decodeIfPresent(String.self, forKey: .forwards) ?? d.forwards
+        extraArgs = try c.decodeIfPresent(String.self, forKey: .extraArgs) ?? d.extraArgs
+        openDisplay = try c.decodeIfPresent(Bool.self, forKey: .openDisplay) ?? d.openDisplay
+        shareFolder = try c.decodeIfPresent(String.self, forKey: .shareFolder) ?? d.shareFolder
+        shareMount = try c.decodeIfPresent(String.self, forKey: .shareMount) ?? d.shareMount
+        shareUID = try c.decodeIfPresent(String.self, forKey: .shareUID) ?? d.shareUID
+    }
 }
 
 @MainActor
@@ -123,6 +149,19 @@ final class Machine: ObservableObject, Identifiable {
         if settings.vncPassword.contains(",") {
             return fail("the display's password may not contain a comma")
         }
+        var isDir: ObjCBool = false
+        let share = settings.shareFolder
+        if !share.isEmpty {
+            guard fm.fileExists(atPath: share, isDirectory: &isDir), isDir.boolValue else {
+                return fail("the shared folder \(share) is not there")
+            }
+            guard settings.shareMount.range(of: "^/[A-Za-z0-9._/-]*$", options: .regularExpression) != nil else {
+                return fail("the guest's mount point must be a path of letters, digits and ._/-")
+            }
+            guard settings.shareUID.allSatisfy(\.isNumber) else {
+                return fail("the shared files' owner must be a number (a guest uid) or empty")
+            }
+        }
 
         // the log
         let logs = fm.homeDirectoryForCurrentUser
@@ -177,6 +216,23 @@ final class Machine: ObservableObject, Identifiable {
         var args = ["mem=\(settings.memoryGB)G", "ncpus=\(settings.cpus)",
                     "ubd0=\(url.path)", "root=/dev/ubda",
                     "vnc=\(vnc),\(settings.width)x\(settings.height),password=\(settings.vncPassword)"]
+        // the shared folder: through a link here, so that its name
+        // (spaces, commas) never reaches the kernel's command line; the
+        // guest's systemd mounts it
+        if !share.isEmpty {
+            do {
+                try fm.createSymbolicLink(atPath: "\(dir)/share", withDestinationPath: share)
+            } catch {
+                return fail("cannot share \(share): \(error.localizedDescription)")
+            }
+            var opts = "nofail"
+            if !settings.shareUID.isEmpty {
+                opts += ",uid=\(settings.shareUID),gid=\(settings.shareUID)"
+            }
+            args += ["hostfs=\(dir)/share",
+                     "systemd.mount-extra=none:\(settings.shareMount):hostfs:\(opts)"]
+            append("UML.app: sharing \(share) at the guest's \(settings.shareMount)\n")
+        }
         args += settings.extraArgs.split(separator: " ").map(String.init)
         args.append("vec0:transport=unixgram,dst=\(dir)/net.sock,mac=\(Self.macAddress)")
         let uml = Process()

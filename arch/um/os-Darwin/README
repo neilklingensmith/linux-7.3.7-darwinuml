@@ -204,6 +204,27 @@ upstream driver gained a "hotplug_mode_update" connector property for
 mutter.  Next: 3D (virglrenderer on Metal, through ANGLE), with the
 renderer in the host layer of the same process.
 
+Power button: SIGTERM to the UML process is a press of it (powerbtn.c,
+powerbtn_user.c): the guest powers off in order (orderly_poweroff(), so
+systemd stops services and unmounts), and the process then exits 0.  A
+second SIGTERM ends it at once, as one always did; so does one sent
+before late boot, when there is no one to shut down yet.
+
+App: build-darwin/scripts/mkapp.sh builds build-darwin/UML.app (and
+UML.zip): a launcher (app/, Swift) with linux and gvproxy in
+Contents/Helpers; disk images stay separate files, added in its window or
+opened from the Finder.  For each image it keeps settings (memory, CPUs,
+display size and password, ssh user, more port forwards, kernel
+arguments), starts gvproxy and linux as run-gnome.sh does (free ports,
+from 5901 for the display and 2222 for ssh; an image another process has
+open is refused), shows the console and keeps it in ~/Library/Logs/UML,
+opens the display in Screen Sharing and an ssh session in Terminal, and
+shuts down with the power button (Force Stop kills the process group).
+Quitting shuts running machines down first.  UML_AUTOSTART=IMAGE in its
+environment starts that image at launch.  It is signed ad hoc: on another
+Mac the first open needs System Settings > Privacy & Security > Open
+Anyway; macOS 26.4 or later on Apple silicon.
+
 Building: see build-darwin/scripts (kbuild-vm.sh builds vmlinux in a Linux
 VM, fetch.sh copies its products back, then
   make -f arch/um/os-Darwin/host/Makefile KOBJ=build-darwin

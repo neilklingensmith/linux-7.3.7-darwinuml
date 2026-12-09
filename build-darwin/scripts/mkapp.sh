@@ -46,6 +46,22 @@ and the launcher's: $source (commit $(git -C "$T" rev-parse --short HEAD)).
 Contents/Helpers/gvproxy is gvisor-tap-vsock's gvproxy, licensed under the
 Apache License 2.0: https://github.com/containers/gvisor-tap-vsock
 EOT
+# 3D (CONFIG_UML_VIRTIO_GPU_3D) links virglrenderer and libepoxy into linux
+V=$B/tools/src
+if grep -q virgl_renderer_init "$B/linux"; then
+	for p in "virglrenderer virglrenderer-1.3.0" "libepoxy libepoxy-1.5.10"; do
+		set -- $p
+		[ -f "$V/$2/COPYING" ] || { echo "mkapp: no $V/$2/COPYING" >&2; exit 1; }
+		cp "$V/$2/COPYING" "$TMP/Contents/Resources/COPYING-$1.txt"
+	done
+	cat >> "$TMP/Contents/Resources/NOTICE.txt" <<EOT
+
+Contents/Helpers/linux also contains virglrenderer 1.3.0 (patched as in
+build-darwin/scripts/virgl-patches) and libepoxy 1.5.10, built by
+build-darwin/scripts/build-virgl.sh; both under the MIT license
+(COPYING-virglrenderer.txt, COPYING-libepoxy.txt).
+EOT
+fi
 
 # inside out: helpers (linux with its entitlement), then the app
 codesign -s - -f --entitlements "$T/arch/um/os-Darwin/host/linux.entitlements" \

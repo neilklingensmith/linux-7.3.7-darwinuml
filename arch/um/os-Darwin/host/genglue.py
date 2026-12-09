@@ -15,7 +15,9 @@ fixed address, UM_KERNEL_BASE.  This script writes:
               kernel's undefined symbols from.
 
 Names the host objects leave undefined resolve, in order, to libSystem (if
-the SDK's libSystem exports them) and then to the kernel.
+the SDK's libSystem exports them), to the static libraries (--lib) and
+frameworks (--framework) the host program is linked with, and then to the
+kernel.
 """
 import argparse
 import glob
@@ -80,10 +82,16 @@ def elf_symbols(path):
     return defined, undefined
 
 
-def libsystem_exports(sdk):
+def libsystem_exports(sdk, frameworks=()):
     names = set()
     tbds = [os.path.join(sdk, 'usr/lib/libSystem.B.tbd')]
     tbds += glob.glob(os.path.join(sdk, 'usr/lib/system/*.tbd'))
+    for fw in frameworks:
+        tbd = os.path.join(sdk, 'System/Library/Frameworks',
+                           fw + '.framework', fw + '.tbd')
+        if not os.path.exists(tbd):
+            sys.exit('genglue: no framework ' + fw + ' in the SDK')
+        tbds.append(tbd)
     for tbd in tbds:
         text = open(tbd).read()
         names.update(re.findall(r"'?(_[A-Za-z0-9_$.]+)'?", text))
@@ -114,11 +122,15 @@ def main():
     ap.add_argument('--sdk', default=subprocess.run(
         ['xcrun', '--show-sdk-path'], capture_output=True,
         text=True).stdout.strip())
+    ap.add_argument('--lib', action='append', default=[])
+    ap.add_argument('--framework', action='append', default=[])
     ap.add_argument('objs', nargs='+')
     args = ap.parse_args()
 
     kdef, kimports = elf_symbols(args.vmlinux)
-    libsys = libsystem_exports(args.sdk)
+    libsys = libsystem_exports(args.sdk, args.framework)
+    if args.lib:
+        libsys |= macho_symbols('nm', args.lib)[0]
     hdef, hundef = macho_symbols('nm', args.objs)
 
     # provided by the static linker, or by glue_tab.c itself

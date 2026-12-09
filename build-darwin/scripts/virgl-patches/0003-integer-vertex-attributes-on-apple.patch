@@ -1,0 +1,25 @@
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -3416,6 +3416,11 @@
+       if (desc->channel[0].normalized)
+          v->elements[i].norm = GL_TRUE;
+       v->elements[i].nr_chan = desc->nr_channels;
++      /* which inputs the vertex shader declares as integers: here, not only
++       * with GL 4.3's vertex attrib binding (macOS's GL 4.1 lacks it, and
++       * without these the shader takes ints as floats) */
++      UPDATE_INT_SIGN_MASK(elements[i].src_format, i,
++                           v->signed_int_bitmask, v->unsigned_int_bitmask);
+ 
+       if (desc->nr_channels == 4 && desc->swizzle[0] == PIPE_SWIZZLE_Z)
+          v->zyxw_bitmask |= 1 << i;
+@@ -7560,6 +7565,10 @@
+        return false;
+    if (strcmp(a, "ARM") == 0)
+       return true;
++   /* Apple's GL converts integers fed to float attributes to float values
++    * rather than passing their bits through as other drivers do */
++   if (strcmp(a, "Apple") == 0)
++      return true;
+    return false;
+ }
+ 

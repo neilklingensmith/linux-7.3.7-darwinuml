@@ -4,7 +4,8 @@
 #   - systemd as init; a login prompt on tty0, the UML console (root's
 #     password: ROOT_PASS); no virtual terminals (UML has none);
 #   - a user "gnome" in group wheel, with sudo (USER_NAME, USER_PASS);
-#   - GDM's login screen on the display (vnc= on UML's command line);
+#   - GDM's login screen on the display (vnc= on UML's command line),
+#     without animations;
 #   - vec0 configured by DHCP (systemd-networkd), sshd on port 22;
 #   - hostname uml, en_US.UTF-8, America/Chicago; Arch's own prompt.
 # Run as root in the user namespace mkarch.sh sets up.
@@ -71,6 +72,22 @@ ln -sf /dev/null $W/proc-sys-fs-binfmt_misc.automount
 # GDM on the display; sshd (host keys made now, not at first boot)
 ln -sf /usr/lib/systemd/system/gdm.service $W/display-manager.service
 in_root systemctl set-default graphical.target >/dev/null
+# GDM's login screen without animations.  With no virtual terminals,
+# logind makes the user's session the active one as soon as it opens, which
+# takes the display from the login screen while it still fades out; under
+# 3D (CONFIG_UML_VIRTIO_GPU_3D) the fade then never ends, and GDM waits on
+# it to start the session.  (Software rendering skips the fade anyway.)
+mkdir -p $R/etc/dconf/profile $R/etc/dconf/db/gdm.d
+cat > $R/etc/dconf/profile/gdm <<'EOF'
+user-db:user
+system-db:gdm
+file-db:/usr/share/gdm/greeter-dconf-defaults
+EOF
+cat > $R/etc/dconf/db/gdm.d/90-uml-no-animations <<'EOF'
+[org/gnome/desktop/interface]
+enable-animations=false
+EOF
+in_root dconf update
 in_root ssh-keygen -A >/dev/null
 # a fresh machine-id at first boot
 : > $R/etc/machine-id

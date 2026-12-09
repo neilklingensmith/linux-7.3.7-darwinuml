@@ -201,8 +201,35 @@ screen's size, or the one a client asked for) and range limits from which
 the kernel infers the usual modes up to 3840x2400; while a client's
 request is new it offers that mode alone, as vnc_kern.c does.  The
 upstream driver gained a "hotplug_mode_update" connector property for
-mutter.  Next: 3D (virglrenderer on Metal, through ANGLE), with the
-renderer in the host layer of the same process.
+mutter.
+
+3D: with CONFIG_UML_VIRTIO_GPU_3D the device offers VIRGL (and the virgl
+capsets), and Mesa's virgl driver in the guest renders on the Mac's GPU.
+os-Darwin/virgl_user.c is the host half: one render thread owns a CGL
+OpenGL 4.1 core context (Apple's GL, on Metal) and runs virglrenderer's
+vrend on it; the kernel queues requests (context and resource create,
+submit, transfers, fences) and the thread answers through a pipe the
+kernel reads from an IRQ.  Scanouts of 3D resources are read back into the
+VNC screen.  The guest gets OpenGL 4.1 core and compatibility and OpenGL
+ES 3.0 (3.1 would need compute shaders, which GL 4.1 lacks).
+virtio_gpu_um.virgl=0 on the command line turns 3D off (2D as before).
+VGL_DEBUG=1 in the environment logs requests that fail.
+
+virglrenderer and libepoxy are built by build-darwin/scripts/build-virgl.sh
+(meson and ninja in a private venv under build-darwin/tools) and linked
+into the host objects (only virgl_* and epoxy_* symbols kept).  The script
+applies build-darwin/scripts/virgl-patches, which fix vrend on macOS's GL:
+multisampling without ARB_texture_storage_multisample (otherwise the guest
+falls back to GL 2.1), a GLSL #version high enough for core features
+instead of #extension lines Apple's compiler refuses, and integer vertex
+attributes (Apple's GL converts ints fed to float inputs to float values,
+which turned Firefox's WebRender output black).
+
+GDM under 3D: with no VTs, logind activates each new session at once, and
+the greeter, losing its DRM master in the middle of its fade-out
+animation, never finishes it, so login hangs.  The images' build scripts
+(arch-files.sh, gnome-files.sh) turn the greeter's animations off through
+dconf (/etc/dconf/db/gdm.d); older images need the same, or virgl=0.
 
 Power button: SIGTERM to the UML process is a press of it (powerbtn.c,
 powerbtn_user.c): the guest powers off in order (orderly_poweroff(), so

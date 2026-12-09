@@ -36,6 +36,16 @@ CFLAGS := $(TARGET) -O2 -g -Wall -Wno-unused-function \
 
 SRCS := $(shell cat $(KOBJ)/host-srcs.txt) \
 	$(HOST)/loader.c $(HOST)/kglue.c $(HOST)/errno.c
+
+# 3D for virtio-gpu (CONFIG_UML_VIRTIO_GPU_3D): virglrenderer and libepoxy
+# as one object whose only globals are their APIs (virgl-host.o, from
+# build-darwin/scripts/build-virgl.sh), and OpenGL
+VIRGL_PREFIX ?= $(srctree)/build-darwin/tools/prefix
+ifneq ($(filter %/virgl_user.c,$(SRCS)),)
+CFLAGS += -I$(VIRGL_PREFIX)/include
+LIBS += $(VIRGL_PREFIX)/lib/virgl-host.o -framework OpenGL
+GLUEFLAGS += --lib $(VIRGL_PREFIX)/lib/virgl-host.o --framework OpenGL
+endif
 ASRCS := $(HOST)/setjmp.S
 
 # one flat object directory: name objects after their source path
@@ -58,7 +68,7 @@ $(OUT):
 # uses of the kernel, and the table the loader resolves kernel imports from
 $(OUT)/glue.S: $(OBJS) $(KOBJ)/vmlinux $(HOST)/genglue.py
 	python3 -I $(HOST)/genglue.py --vmlinux $(KOBJ)/vmlinux \
-		--out-s $(OUT)/glue.S --out-c $(OUT)/glue_tab.c $(OBJS)
+		--out-s $(OUT)/glue.S --out-c $(OUT)/glue_tab.c $(GLUEFLAGS) $(OBJS)
 $(OUT)/glue_tab.c: $(OUT)/glue.S
 
 $(OUT)/glue.o: $(OUT)/glue.S
@@ -70,7 +80,7 @@ $(OUT)/glue_tab.o: $(OUT)/glue_tab.c $(OUT)/glue.S
 $(KOBJ)/linux: $(OBJS) $(OUT)/glue.o $(OUT)/glue_tab.o $(KOBJ)/vmlinux \
 		$(HOST)/linux.entitlements
 	$(CC) $(TARGET) -o $@ $(OBJS) $(OUT)/glue.o $(OUT)/glue_tab.o \
-		-Wl,-sectcreate,__VMLINUX,__vmlinux,$(KOBJ)/vmlinux
+		$(LIBS) -Wl,-sectcreate,__VMLINUX,__vmlinux,$(KOBJ)/vmlinux
 	codesign -s - -f --entitlements $(HOST)/linux.entitlements $@
 
 clean:

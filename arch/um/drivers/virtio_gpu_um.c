@@ -17,12 +17,20 @@
  *  - the scanout is copied into the VNC server's screen (vnc_kern.h), and
  *    the cursor plane's image goes to VNC clients as a cursor shape.
  *
- * Only the 2D commands exist so far: resources whose contents are guest
- * memory (attached backing), a scanout, flushes, and a cursor.  A 2D
- * resource's "host" copy is its backing itself: TRANSFER_TO_HOST_2D does
- * nothing, and a flush copies from the backing to the screen (a guest that
- * draws between transfer and flush shows the newer picture, which no
- * guest can tell from a host that copied later).
+ * 2D: resources whose contents are guest memory (attached backing), a
+ * scanout, flushes, and a cursor.  A 2D resource's "host" copy is its
+ * backing itself: TRANSFER_TO_HOST_2D does nothing, and a flush copies from
+ * the backing to the screen (a guest that draws between transfer and flush
+ * shows the newer picture, which no guest can tell from a host that copied
+ * later).
+ *
+ * 3D (CONFIG_UML_VIRTIO_GPU_3D, unless virtio_gpu_um.virgl=0 or the Mac
+ * has no usable OpenGL): the device offers VIRTIO_GPU_F_VIRGL, and every
+ * resource lives in virglrenderer, in the host program (virgl_user.h):
+ * Mesa's virgl driver in the guest renders on the Mac's GPU.  A flush of
+ * the scanout reads the shown part back into the VNC screen.  A command
+ * with a fence is answered when virglrenderer retires the fence: its reply
+ * is written at once and held back from the used ring until then.
  *
  * Size: the display's preferred mode is the size of the VNC screen, or the
  * size a VNC client last asked for, which raises a display event.  As with
@@ -43,8 +51,11 @@
 #include <linux/xarray.h>
 #include <uapi/linux/virtio_gpu.h>
 #include <uapi/linux/virtio_ids.h>
+#include <irq_kern.h>
+#include <os.h>
 #include "vnc_user.h"
 #include "vnc_kern.h"
+#include "virgl_user.h"
 
 #define VGPU_NAME		"uml-virtio-gpu"
 #define VGPU_QUEUE_SIZE		256
@@ -56,13 +67,23 @@
 /* the largest of the usual modes offered, as vnc_kern.c's */
 #define VGPU_LIST_WIDTH		3840
 #define VGPU_LIST_HEIGHT	2400
+/* the largest capset taken from the renderer */
+#define VGPU_CAPSET_MAX		4096
+
+#ifdef CONFIG_UML_VIRTIO_GPU_3D
+static bool vgpu_virgl_param = true;
+module_param_named(virgl, vgpu_virgl_param, bool, 0444);
+MODULE_PARM_DESC(virgl, "3D on the Mac's GPU, if it can (default: on)");
+#endif
 
 struct vgpu_resource {
-	u32 format, width, height;
+	u32 id, format, width, height;
 	struct page **pages;	/* the backing, */
 	unsigned int npages;
 	void *vaddr;		/* mapped */
 	size_t size;
+	struct vgl_iov *iov;	/* 3D: the backing, as the renderer has it */
+	unsigned int niov;
 };
 
 struct vgpu_queue {
@@ -104,8 +125,26 @@ struct vgpu {
 		struct virtio_gpu_ctrl_hdr hdr;
 		struct virtio_gpu_resp_display_info display_info;
 		struct virtio_gpu_resp_edid edid;
+		struct virtio_gpu_resp_capset_info capset_info;
+		u8 capset[sizeof(struct virtio_gpu_resp_capset) +
+			  VGPU_CAPSET_MAX];
 	} resp;
 	u32 cursor[VNC_CURSOR_MAX * VNC_CURSOR_MAX];
+
+	/* 3D */
+	bool virgl;			/* resources live in the renderer */
+	int vgl_fd, vgl_irq;
+	struct vgl_info vgl_info;
+	struct vgl_req vreq;		/* the worker's request */
+	struct vgl_req *vgl_cur;	/* the one the host carries out */
+	struct completion vgl_done;
+	/* replies held back until their fence is retired, in order */
+	struct vgpu_held {
+		u16 head;
+		u32 len;
+		u32 fence;
+	} held[VGPU_QUEUE_SIZE];
+	unsigned int nheld;
 };
 
 static inline struct vgpu *to_vgpu(struct virtio_device *vdev)
@@ -292,6 +331,9 @@ static bool vgpu_format_ok(u32 format)
 	       format == VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM;
 }
 
+static void vgl_show(struct vgpu *g, struct vgpu_resource *res,
+		     u32 x1, u32 y1, u32 x2, u32 y2);
+
 /* copy the part r (resource coordinates) of the scanout to the screen */
 static void vgpu_show(struct vgpu *g, struct vgpu_resource *res,
 		      const struct virtio_gpu_rect *r)
@@ -303,9 +345,14 @@ static void vgpu_show(struct vgpu *g, struct vgpu_resource *res,
 	size_t stride = (size_t)res->width * 4, len;
 	u32 y;
 
-	if (x1 >= x2 || y1 >= y2 || !res->vaddr || !vgpu_format_ok(res->format))
+	if (x1 >= x2 || y1 >= y2 || !vgpu_format_ok(res->format))
 		return;
-	if ((y2 - 1) * stride + x2 * 4 > res->size)
+	if (g->virgl) {
+		vgl_show(g, res, x1, y1, x2, y2);
+		vnc_display_damage(x1 - s->x, y1 - s->y, x2 - x1, y2 - y1);
+		return;
+	}
+	if (!res->vaddr || (y2 - 1) * stride + x2 * 4 > res->size)
 		return;
 	len = (x2 - x1) * 4;
 	for (y = y1; y < y2; y++)
@@ -374,6 +421,7 @@ static u32 vgpu_create_2d(struct vgpu *g, size_t len)
 	res = kzalloc_obj(*res);
 	if (!res)
 		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+	res->id = id;
 	res->format = le32_to_cpu(cmd->format);
 	res->width = le32_to_cpu(cmd->width);
 	res->height = le32_to_cpu(cmd->height);
@@ -552,13 +600,492 @@ static u32 vgpu_flush(struct vgpu *g, size_t len)
 	return VIRTIO_GPU_RESP_OK_NODATA;
 }
 
+/* ---- 3D: the renderer in the host program ---- */
+
+#ifdef CONFIG_UML_VIRTIO_GPU_3D
+
+static void *vgpu_phys(u64 addr, u32 len);
+
+static struct vgl_req *vgl_req(struct vgpu *g, int op)
+{
+	memset(&g->vreq, 0, sizeof(g->vreq));
+	g->vreq.op = op;
+	return &g->vreq;
+}
+
+/* have the host's renderer carry out g->vreq; sleep until it has */
+static int vgl_call(struct vgpu *g)
+{
+	reinit_completion(&g->vgl_done);
+	WRITE_ONCE(g->vgl_cur, &g->vreq);
+	vgl_user_queue(&g->vreq);
+	wait_for_completion(&g->vgl_done);
+	return g->vreq.result;
+}
+
+/* the renderer finished a request, or retired a fence */
+static irqreturn_t vgl_interrupt(int irq, void *data)
+{
+	struct vgpu *g = data;
+	struct vgl_req *r;
+	char buf[64];
+
+	while (os_read_file(g->vgl_fd, buf, sizeof(buf)) > 0)
+		;
+	r = READ_ONCE(g->vgl_cur);
+	if (r && smp_load_acquire(&r->done)) {
+		WRITE_ONCE(g->vgl_cur, NULL);
+		complete(&g->vgl_done);
+	}
+	if (READ_ONCE(g->nheld))
+		queue_work(g->wq, &g->work);
+	return IRQ_HANDLED;
+}
+
+/* the part x1,y1 - x2,y2 of res (the scanout) read into the screen */
+static void vgl_show(struct vgpu *g, struct vgpu_resource *res,
+		     u32 x1, u32 y1, u32 x2, u32 y2)
+{
+	const struct virtio_gpu_rect *s = &g->scanout;
+	struct vgl_req *r = vgl_req(g, VGL_READ);
+
+	r->res = res->id;
+	r->box = (struct vgl_box){ x1, y1, 0, x2 - x1, y2 - y1, 1 };
+	r->stride = g->width * 4;
+	r->data = g->screen + ((size_t)(y1 - s->y) * g->width + x1 - s->x) * 4;
+	if (vgl_call(g))
+		pr_warn_once(VGPU_NAME ": can't read resource %u back: %d\n",
+			     res->id, r->result);
+}
+
+static u32 vgl_create(struct vgpu *g, u32 id, const struct vgl_create *c)
+{
+	struct vgpu_resource *res;
+	struct vgl_req *r;
+
+	if (!id || xa_load(&g->resources, id))
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	if (!c->width || !c->height)
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	res = kzalloc_obj(*res);
+	if (!res)
+		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+	res->id = id;
+	res->format = c->format;
+	res->width = c->width;
+	res->height = c->height;
+	if (xa_err(xa_store(&g->resources, id, res, GFP_KERNEL))) {
+		kfree(res);
+		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+	}
+	r = vgl_req(g, VGL_RES_CREATE);
+	r->res = id;
+	r->create = *c;
+	if (vgl_call(g)) {
+		xa_erase(&g->resources, id);
+		kfree(res);
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	}
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_create_2d(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_resource_create_2d *cmd = g->req;
+	struct vgl_create c = {
+		.target = 2,		/* PIPE_TEXTURE_2D */
+		.bind = 1 << 1,		/* VIRGL_BIND_RENDER_TARGET */
+		.depth = 1,
+		.array_size = 1,
+		.flags = VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
+	};
+
+	NEED(*cmd);
+	c.format = le32_to_cpu(cmd->format);
+	c.width = le32_to_cpu(cmd->width);
+	c.height = le32_to_cpu(cmd->height);
+	if (c.width > VGPU_MAX_DIM || c.height > VGPU_MAX_DIM)
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	return vgl_create(g, le32_to_cpu(cmd->resource_id), &c);
+}
+
+static u32 vgl_create_3d(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_resource_create_3d *cmd = g->req;
+	struct vgl_create c;
+
+	NEED(*cmd);
+	c.target = le32_to_cpu(cmd->target);
+	c.format = le32_to_cpu(cmd->format);
+	c.bind = le32_to_cpu(cmd->bind);
+	c.width = le32_to_cpu(cmd->width);
+	c.height = le32_to_cpu(cmd->height);
+	c.depth = le32_to_cpu(cmd->depth);
+	c.array_size = le32_to_cpu(cmd->array_size);
+	c.last_level = le32_to_cpu(cmd->last_level);
+	c.nr_samples = le32_to_cpu(cmd->nr_samples);
+	c.flags = le32_to_cpu(cmd->flags);
+	return vgl_create(g, le32_to_cpu(cmd->resource_id), &c);
+}
+
+/* the renderer lets go of res's backing */
+static void vgl_drop_backing(struct vgpu *g, struct vgpu_resource *res, int op)
+{
+	struct vgl_req *r = vgl_req(g, op);
+
+	r->res = res->id;
+	vgl_call(g);
+	kfree(res->iov);
+	res->iov = NULL;
+	res->niov = 0;
+}
+
+static u32 vgl_unref(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_resource_unref *cmd = g->req;
+	struct vgpu_resource *res;
+	u32 id;
+
+	NEED(*cmd);
+	id = le32_to_cpu(cmd->resource_id);
+	res = xa_erase(&g->resources, id);
+	if (!res)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	if (g->scanout_id == id)
+		g->scanout_id = 0;
+	vgl_drop_backing(g, res, VGL_RES_UNREF);
+	kfree(res);
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+/* the backing: guest memory, an iovec an entry (physically contiguous) */
+static u32 vgl_attach(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_resource_attach_backing *cmd = g->req;
+	struct virtio_gpu_mem_entry *ents = (void *)(cmd + 1);
+	struct vgpu_resource *res;
+	struct vgl_iov *iov;
+	struct vgl_req *r;
+	unsigned int n, i;
+
+	NEED(*cmd);
+	res = xa_load(&g->resources, le32_to_cpu(cmd->resource_id));
+	if (!res)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	n = le32_to_cpu(cmd->nr_entries);
+	if (!n || n > (len - sizeof(*cmd)) / sizeof(*ents) || res->iov)
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	iov = kmalloc_array(n, sizeof(*iov), GFP_KERNEL);
+	if (!iov)
+		return VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+	for (i = 0; i < n; i++) {
+		u32 elen = le32_to_cpu(ents[i].length);
+
+		iov[i].base = vgpu_phys(le64_to_cpu(ents[i].addr), elen);
+		iov[i].len = elen;
+		if (!iov[i].base) {
+			kfree(iov);
+			return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+		}
+	}
+	r = vgl_req(g, VGL_ATTACH);
+	r->res = res->id;
+	r->iov = iov;
+	r->niov = n;
+	if (vgl_call(g)) {
+		kfree(iov);
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	}
+	res->iov = iov;
+	res->niov = n;
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_detach_backing(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_resource_detach_backing *cmd = g->req;
+	struct vgpu_resource *res;
+
+	NEED(*cmd);
+	res = xa_load(&g->resources, le32_to_cpu(cmd->resource_id));
+	if (!res)
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	vgl_drop_backing(g, res, VGL_DETACH);
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_transfer_2d(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_transfer_to_host_2d *cmd = g->req;
+	struct vgl_req *r;
+
+	NEED(*cmd);
+	r = vgl_req(g, VGL_TRANSFER_TO);
+	r->res = le32_to_cpu(cmd->resource_id);
+	if (!xa_load(&g->resources, r->res))
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	r->box = (struct vgl_box){ le32_to_cpu(cmd->r.x), le32_to_cpu(cmd->r.y),
+				   0, le32_to_cpu(cmd->r.width),
+				   le32_to_cpu(cmd->r.height), 1 };
+	r->offset = le64_to_cpu(cmd->offset);
+	return vgl_call(g) ? VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER :
+			     VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_transfer_3d(struct vgpu *g, size_t len, int op)
+{
+	struct virtio_gpu_transfer_host_3d *cmd = g->req;
+	struct vgl_req *r;
+
+	NEED(*cmd);
+	r = vgl_req(g, op);
+	r->res = le32_to_cpu(cmd->resource_id);
+	if (!xa_load(&g->resources, r->res))
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	r->ctx = le32_to_cpu(cmd->hdr.ctx_id);
+	r->level = le32_to_cpu(cmd->level);
+	r->stride = le32_to_cpu(cmd->stride);
+	r->layer_stride = le32_to_cpu(cmd->layer_stride);
+	r->offset = le64_to_cpu(cmd->offset);
+	r->box = (struct vgl_box){ le32_to_cpu(cmd->box.x),
+				   le32_to_cpu(cmd->box.y),
+				   le32_to_cpu(cmd->box.z),
+				   le32_to_cpu(cmd->box.w),
+				   le32_to_cpu(cmd->box.h),
+				   le32_to_cpu(cmd->box.d) };
+	return vgl_call(g) ? VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER :
+			     VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_submit(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_cmd_submit *cmd = g->req;
+	struct vgl_req *r;
+	u32 size;
+
+	NEED(*cmd);
+	size = le32_to_cpu(cmd->size);
+	if (size > len - sizeof(*cmd) || size % 4)
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	r = vgl_req(g, VGL_SUBMIT);
+	r->ctx = le32_to_cpu(cmd->hdr.ctx_id);
+	r->data = cmd + 1;
+	r->len = size;
+	return vgl_call(g) ? VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER :
+			     VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_ctx_create(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_ctx_create *cmd = g->req;
+	struct vgl_req *r;
+
+	NEED(*cmd);
+	r = vgl_req(g, VGL_CTX_CREATE);
+	r->ctx = le32_to_cpu(cmd->hdr.ctx_id);
+	r->len = min(le32_to_cpu(cmd->nlen), (u32)sizeof(cmd->debug_name));
+	r->data = cmd->debug_name;
+	if (!r->ctx)
+		return VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID;
+	return vgl_call(g) ? VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID :
+			     VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_ctx_destroy(struct vgpu *g, size_t len)
+{
+	struct virtio_gpu_ctrl_hdr *hdr = g->req;
+	struct vgl_req *r = vgl_req(g, VGL_CTX_DESTROY);
+
+	r->ctx = le32_to_cpu(hdr->ctx_id);
+	vgl_call(g);
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_ctx_resource(struct vgpu *g, size_t len, int op)
+{
+	struct virtio_gpu_ctx_resource *cmd = g->req;
+	struct vgl_req *r;
+
+	NEED(*cmd);
+	r = vgl_req(g, op);
+	r->ctx = le32_to_cpu(cmd->hdr.ctx_id);
+	r->res = le32_to_cpu(cmd->resource_id);
+	if (!xa_load(&g->resources, r->res))
+		return VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
+	vgl_call(g);
+	return VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static u32 vgl_capset_info(struct vgpu *g, size_t len, size_t *rlen)
+{
+	struct virtio_gpu_get_capset_info *cmd = g->req;
+	struct virtio_gpu_resp_capset_info *ci = &g->resp.capset_info;
+	u32 i;
+
+	NEED(*cmd);
+	i = le32_to_cpu(cmd->capset_index);
+	if (i >= le32_to_cpu(g->config.num_capsets))
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	memset(ci, 0, sizeof(*ci));
+	ci->capset_id = cpu_to_le32(i + 1);	/* VIRGL, VIRGL2 */
+	ci->capset_max_version = cpu_to_le32(g->vgl_info.capset_max_ver[i]);
+	ci->capset_max_size = cpu_to_le32(g->vgl_info.capset_max_size[i]);
+	*rlen = sizeof(*ci);
+	return VIRTIO_GPU_RESP_OK_CAPSET_INFO;
+}
+
+static u32 vgl_capset(struct vgpu *g, size_t len, size_t *rlen)
+{
+	struct virtio_gpu_get_capset *cmd = g->req;
+	struct virtio_gpu_resp_capset *rc = (void *)g->resp.capset;
+	u32 id, version, size;
+	struct vgl_req *r;
+
+	NEED(*cmd);
+	id = le32_to_cpu(cmd->capset_id);
+	version = le32_to_cpu(cmd->capset_version);
+	if (!id || id > le32_to_cpu(g->config.num_capsets) ||
+	    version > g->vgl_info.capset_max_ver[id - 1])
+		return VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+	size = g->vgl_info.capset_max_size[id - 1];
+	memset(rc->capset_data, 0, size);
+	r = vgl_req(g, VGL_CAPSET);
+	r->set = id;
+	r->version = version;
+	r->data = rc->capset_data;
+	r->len = size;
+	vgl_call(g);
+	*rlen = sizeof(*rc) + size;
+	return VIRTIO_GPU_RESP_OK_CAPSET;
+}
+
+/* the 3D device's commands; 0 for those it shares with the 2D one */
+static u32 vgl_command(struct vgpu *g, u32 type, size_t len, size_t *rlen)
+{
+	switch (type) {
+	case VIRTIO_GPU_CMD_GET_CAPSET_INFO:
+		return vgl_capset_info(g, len, rlen);
+	case VIRTIO_GPU_CMD_GET_CAPSET:
+		return vgl_capset(g, len, rlen);
+	case VIRTIO_GPU_CMD_CTX_CREATE:
+		return vgl_ctx_create(g, len);
+	case VIRTIO_GPU_CMD_CTX_DESTROY:
+		return vgl_ctx_destroy(g, len);
+	case VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE:
+		return vgl_ctx_resource(g, len, VGL_CTX_ATTACH);
+	case VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE:
+		return vgl_ctx_resource(g, len, VGL_CTX_DETACH);
+	case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
+		return vgl_create_2d(g, len);
+	case VIRTIO_GPU_CMD_RESOURCE_CREATE_3D:
+		return vgl_create_3d(g, len);
+	case VIRTIO_GPU_CMD_RESOURCE_UNREF:
+		return vgl_unref(g, len);
+	case VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING:
+		return vgl_attach(g, len);
+	case VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING:
+		return vgl_detach_backing(g, len);
+	case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D:
+		return vgl_transfer_2d(g, len);
+	case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D:
+		return vgl_transfer_3d(g, len, VGL_TRANSFER_TO);
+	case VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D:
+		return vgl_transfer_3d(g, len, VGL_TRANSFER_FROM);
+	case VIRTIO_GPU_CMD_SUBMIT_3D:
+		return vgl_submit(g, len);
+	}
+	return 0;
+}
+
+/* the cursor from a 3D resource */
+static void vgl_cursor(struct vgpu *g, u32 id, u32 hot_x, u32 hot_y)
+{
+	struct vgl_req *r = vgl_req(g, VGL_CURSOR);
+
+	r->res = id;
+	r->data = g->cursor;
+	if (!id || !xa_load(&g->resources, id) || vgl_call(g))
+		vnc_display_cursor(NULL, 0, 0, 0, 0);
+	else
+		vnc_display_cursor(g->cursor, r->w, r->h, hot_x, hot_y);
+}
+
+/* the renderer starts again from nothing */
+static void vgl_reset(struct vgpu *g)
+{
+	struct vgpu_resource *res;
+	unsigned long id;
+
+	vgl_req(g, VGL_RESET);
+	vgl_call(g);
+	xa_for_each(&g->resources, id, res) {
+		kfree(res->iov);
+		res->iov = NULL;
+	}
+	g->nheld = 0;
+}
+
+static int vgl_start(struct vgpu *g)
+{
+	int fd, irq, i, n = 0;
+
+	if (!vgpu_virgl_param)
+		return -ENODEV;
+	fd = vgl_user_start(&g->vgl_info);
+	if (fd < 0) {
+		pr_info(VGPU_NAME ": no 3D (%d): the Mac's OpenGL is not usable\n",
+			fd);
+		return fd;
+	}
+	init_completion(&g->vgl_done);
+	g->vgl_fd = fd;
+	irq = um_request_irq(UM_IRQ_ALLOC, fd, IRQ_READ, vgl_interrupt, 0,
+			     "virgl", g);
+	if (irq < 0)
+		return irq;	/* the renderer's thread stays, idle */
+	g->vgl_irq = irq;
+	for (i = 0; i < VGL_NCAPSETS; i++) {
+		if (!g->vgl_info.capset_max_ver[i] ||
+		    g->vgl_info.capset_max_size[i] > VGPU_CAPSET_MAX)
+			break;
+		n++;
+	}
+	g->config.num_capsets = cpu_to_le32(n);
+	g->virgl = true;
+	pr_info(VGPU_NAME ": 3D on %s\n", g->vgl_info.renderer);
+	return 0;
+}
+
+#else /* !CONFIG_UML_VIRTIO_GPU_3D */
+
+static void vgl_show(struct vgpu *g, struct vgpu_resource *res,
+		     u32 x1, u32 y1, u32 x2, u32 y2) { }
+static u32 vgl_command(struct vgpu *g, u32 type, size_t len, size_t *rlen)
+{
+	return 0;
+}
+static void vgl_cursor(struct vgpu *g, u32 id, u32 hot_x, u32 hot_y) { }
+static void vgl_reset(struct vgpu *g) { }
+static int vgl_start(struct vgpu *g)
+{
+	return -ENODEV;
+}
+
+#endif
+
 static u32 vgpu_command(struct vgpu *g, size_t len, size_t *rlen)
 {
 	struct virtio_gpu_ctrl_hdr *hdr = g->req;
+	u32 type;
 
 	*rlen = sizeof(struct virtio_gpu_ctrl_hdr);
 	if (len < sizeof(*hdr))
 		return VIRTIO_GPU_RESP_ERR_UNSPEC;
+	if (g->virgl) {
+		type = vgl_command(g, le32_to_cpu(hdr->type), len, rlen);
+		if (type)
+			return type;
+	}
 	switch (le32_to_cpu(hdr->type)) {
 	case VIRTIO_GPU_CMD_GET_DISPLAY_INFO:
 		return vgpu_display_info(g, rlen);
@@ -595,6 +1122,11 @@ static void vgpu_cursor_command(struct vgpu *g, size_t len)
 	    le32_to_cpu(cmd->hdr.type) != VIRTIO_GPU_CMD_UPDATE_CURSOR)
 		return;	/* a move: VNC clients draw it at their pointer */
 	id = le32_to_cpu(cmd->resource_id);
+	if (g->virgl) {
+		vgl_cursor(g, id, le32_to_cpu(cmd->hot_x),
+			   le32_to_cpu(cmd->hot_y));
+		return;
+	}
 	res = id ? xa_load(&g->resources, id) : NULL;
 	if (!res || !res->vaddr || !vgpu_format_ok(res->format)) {
 		vnc_display_cursor(NULL, 0, 0, 0, 0);
@@ -714,12 +1246,68 @@ static void vgpu_interrupt(struct vgpu_queue *q)
 	local_irq_restore(flags);
 }
 
+/*
+ * 3D: hold back the reply to a fenced command until virglrenderer retires
+ * the fence (true), or answer it now (false: no fence, it failed, or the
+ * renderer took no fence)
+ */
+static bool vgpu_hold(struct vgpu *g, struct vgpu_chain *ch, u32 type,
+		      u32 written)
+{
+#ifdef CONFIG_UML_VIRTIO_GPU_3D
+	struct virtio_gpu_ctrl_hdr *hdr = g->req;
+	struct vgl_req *r;
+
+	if (!g->virgl || ch->out_len < sizeof(*hdr) ||
+	    type >= VIRTIO_GPU_RESP_ERR_UNSPEC ||
+	    !(le32_to_cpu(hdr->flags) & VIRTIO_GPU_FLAG_FENCE) ||
+	    g->nheld == ARRAY_SIZE(g->held))
+		return false;
+	r = vgl_req(g, VGL_FENCE);
+	r->fence = (u32)le64_to_cpu(hdr->fence_id);
+	r->ctx = le32_to_cpu(hdr->ctx_id);
+	if (vgl_call(g))
+		return false;
+	g->held[g->nheld].head = ch->head;
+	g->held[g->nheld].len = written;
+	g->held[g->nheld].fence = r->fence;
+	WRITE_ONCE(g->nheld, g->nheld + 1);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/* answer the held replies whose fences are retired: whether there were any */
+static bool vgpu_release_held(struct vgpu *g)
+{
+#ifdef CONFIG_UML_VIRTIO_GPU_3D
+	u32 done = vgl_user_fence();
+	unsigned int i, k = 0;
+	bool any = false;
+
+	for (i = 0; i < g->nheld; i++) {
+		if ((s32)(done - g->held[i].fence) >= 0) {
+			vgpu_push(&g->queue[0], g->held[i].head,
+				  g->held[i].len);
+			any = true;
+		} else {
+			g->held[k++] = g->held[i];
+		}
+	}
+	WRITE_ONCE(g->nheld, k);
+	return any;
+#else
+	return false;
+#endif
+}
+
 /* carry out what is on queue i: whether there was any */
 static bool vgpu_serve(struct vgpu *g, int i)
 {
 	struct vgpu_queue *q = &g->queue[i];
 	struct vgpu_chain ch;
-	bool any = false;
+	bool any = false, pushed = false;
 	int ret;
 
 	if (!q->vq)
@@ -753,12 +1341,17 @@ static bool vgpu_serve(struct vgpu *g, int i)
 				g->resp.hdr.ring_idx = hdr->ring_idx;
 			}
 			written = vgpu_reply(&ch, &g->resp, rlen);
+			if (vgpu_hold(g, &ch, type, written))
+				continue;
 		} else {
 			vgpu_cursor_command(g, ch.out_len);
 		}
 		vgpu_push(q, ch.head, written);
+		pushed = true;
 	}
-	if (any)
+	if (i == 0 && g->nheld && vgpu_release_held(g))
+		pushed = true;
+	if (pushed)
 		vgpu_interrupt(q);
 	return any;
 }
@@ -772,6 +1365,8 @@ static void vgpu_work(struct work_struct *work)
 		any = vgpu_serve(g, 0);
 		any |= vgpu_serve(g, 1);
 	} while (any);
+	if (g->nheld && g->queue[0].vq && vgpu_release_held(g))
+		vgpu_interrupt(&g->queue[0]);
 }
 
 /* ---- the transport ---- */
@@ -840,6 +1435,8 @@ static void vgpu_reset(struct virtio_device *vdev)
 	g->config.events_read = 0;
 	spin_unlock_irq(&g->lock);
 	cancel_work_sync(&g->work);
+	if (g->virgl)
+		vgl_reset(g);
 	vgpu_free_resources(g);
 	vnc_display_cursor(NULL, 0, 0, 0, 0);
 }
@@ -895,7 +1492,11 @@ fail:
 
 static u64 vgpu_get_features(struct virtio_device *vdev)
 {
-	return BIT_ULL(VIRTIO_F_VERSION_1) | BIT_ULL(VIRTIO_GPU_F_EDID);
+	u64 f = BIT_ULL(VIRTIO_F_VERSION_1) | BIT_ULL(VIRTIO_GPU_F_EDID);
+
+	if (to_vgpu(vdev)->virgl)
+		f |= BIT_ULL(VIRTIO_GPU_F_VIRGL);
+	return f;
 }
 
 static int vgpu_finalize_features(struct virtio_device *vdev)
@@ -969,6 +1570,7 @@ static int vgpu_probe(struct platform_device *pdev)
 		ret = -ENODEV;
 		goto free;
 	}
+	vgl_start(g);		/* else 2D */
 	platform_set_drvdata(pdev, g);
 	ret = register_virtio_device(&g->vdev);
 	if (ret) {

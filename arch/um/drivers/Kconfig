@@ -185,12 +185,26 @@ config UML_VIRTIO_GPU
 	  display, which then keeps only the keyboard, pointer and server
 	  (vnc=...,display=umvnc gives the VNC driver's own display back).
 	  The device and its transport need no host process: the kernel
-	  carries out the driver's commands itself.  2D only, so far:
+	  carries out the driver's commands itself.  Without 3D (below),
 	  compositors render in software, as on the VNC driver's display,
 	  but VNC clients that take cursor shapes draw the pointer
 	  themselves.
 
 	  If unsure, say N.
+
+config UML_VIRTIO_GPU_3D
+	bool "3D on the Mac's GPU (virgl)"
+	depends on UML_VIRTIO_GPU=y
+	default y
+	help
+	  The virtio-gpu device offers 3D (VIRTIO_GPU_F_VIRGL): Mesa's virgl
+	  driver in the guest renders with the Mac's OpenGL 4.1 (on Metal)
+	  through virglrenderer, which runs in a thread of the host program.
+	  Guests get OpenGL up to 4.1 and OpenGL ES 3; GNOME and Firefox
+	  render on the GPU.  The host program is linked with virglrenderer
+	  and libepoxy, built by build-darwin/scripts/build-virgl.sh.
+	  virtio_gpu_um.virgl=0 on the command line turns 3D off, as does a
+	  Mac without usable OpenGL.
 
 config UML_PCI
 	bool

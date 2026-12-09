@@ -109,6 +109,22 @@ while :; do
 done
 EOF
 chmod 755 $R/usr/local/sbin/display-setup $R/usr/local/sbin/gnome-start
+# GDM's login screen without animations.  With no virtual terminals,
+# logind makes the user's session the active one as soon as it opens, which
+# takes the display from the login screen while it still fades out; under
+# 3D (CONFIG_UML_VIRTIO_GPU_3D) the fade then never ends, and GDM waits on
+# it to start the session.  (Software rendering skips the fade anyway.)
+mkdir -p $R/etc/dconf/profile $R/etc/dconf/db/gdm.d
+cat > $R/etc/dconf/profile/gdm <<'EOF'
+user-db:user
+system-db:gdm
+file-db:/usr/share/gdm/greeter-dconf-defaults
+EOF
+cat > $R/etc/dconf/db/gdm.d/90-uml-no-animations <<'EOF'
+[org/gnome/desktop/interface]
+enable-animations=false
+EOF
+chroot $R dconf update
 # as root: the user's runtime directory, then the session
 cat > $R/usr/local/sbin/gnome-rdp <<EOF
 #!/bin/sh

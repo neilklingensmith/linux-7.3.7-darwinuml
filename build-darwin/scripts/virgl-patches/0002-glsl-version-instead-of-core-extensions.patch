@@ -1,0 +1,174 @@
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -6173,6 +6173,50 @@
+                      const char *verb)
+ {
+    emit_ver_extf(glsl_strbufs, "#extension GL_%s : %s\n", name, verb);
++}
++
++/* The desktop GLSL version that has an extension's feature built in; 0 if none */
++static unsigned glsl_core_version(const char *ext)
++{
++   static const struct { const char *ext; unsigned ver; } core[] = {
++      { "ARB_texture_rectangle", 140 },
++      { "ARB_draw_instanced", 140 },
++      { "ARB_uniform_buffer_object", 140 },
++      { "ARB_fragment_coord_conventions", 150 },
++      { "ARB_texture_multisample", 150 },
++      { "ARB_explicit_attrib_location", 330 },
++      { "ARB_shader_bit_encoding", 330 },
++      { "ARB_tessellation_shader", 400 },
++      { "ARB_texture_cube_map_array", 400 },
++      { "ARB_texture_query_lod", 400 },
++      { "ARB_texture_gather", 400 },
++      { "ARB_sample_shading", 400 },
++      { "ARB_gpu_shader5", 400 },
++      { "ARB_gpu_shader_fp64", 400 },
++      { "ARB_separate_shader_objects", 410 },
++      { "ARB_viewport_array", 410 },
++      { "ARB_shader_image_load_store", 420 },
++      { "ARB_shader_atomic_counters", 420 },
++      { "ARB_conservative_depth", 420 },
++      { "ARB_arrays_of_arrays", 430 },
++      { "ARB_shader_storage_buffer_object", 430 },
++      { "ARB_texture_query_levels", 430 },
++      { "ARB_fragment_layer_viewport", 430 },
++      { "ARB_shader_image_size", 430 },
++      { "ARB_explicit_uniform_location", 430 },
++      { "ARB_enhanced_layouts", 440 },
++      { "ARB_cull_distance", 450 },
++      { "ARB_derivative_control", 450 },
++      { "ARB_ES3_1_compatibility", 450 },
++      { "ARB_shader_texture_image_samples", 450 },
++      { "ARB_shader_draw_parameters", 460 },
++      { "ARB_shader_group_vote", 460 },
++      { "ARB_shader_atomic_counter_ops", 460 },
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(core); i++)
++      if (!strcmp(core[i].ext, ext))
++         return core[i].ver;
++   return 0;
+ }
+ 
+ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *glsl_strbufs)
+@@ -6266,65 +6310,77 @@
+       emit_hdr(glsl_strbufs, "precision highp float;\n");
+       emit_hdr(glsl_strbufs, "precision highp int;\n");
+    } else {
+-      if (ctx->prog_type == TGSI_PROCESSOR_COMPUTE) {
+-         emit_ver_ext(glsl_strbufs, "#version 330\n");
+-         emit_ext(glsl_strbufs, "ARB_compute_shader", "require");
+-      } else {
+-         if (ctx->glsl_ver_required > 150)
+-            emit_ver_extf(glsl_strbufs, "#version %d\n", ctx->glsl_ver_required);
+-         else if (ctx->prog_type == TGSI_PROCESSOR_GEOMETRY ||
+-             ctx->prog_type == TGSI_PROCESSOR_TESS_EVAL ||
+-             ctx->prog_type == TGSI_PROCESSOR_TESS_CTRL ||
+-             ctx->glsl_ver_required == 150)
+-            emit_ver_ext(glsl_strbufs, "#version 150\n");
+-         else if (ctx->glsl_ver_required == 140)
+-            emit_ver_ext(glsl_strbufs, "#version 140\n");
+-         else
+-            emit_ver_ext(glsl_strbufs, "#version 130\n");
+-      }
++      /* The extensions the shader needs, then the version: on a core
++       * profile, where the host's GLSL has a feature built in, the version
++       * that has it, not the extension; some compilers (macOS's) take no
++       * #extension for what their version has built in. */
++      const char *exts[ARRAY_SIZE(shader_req_table) + 16];
++      unsigned n = 0, ver = ctx->glsl_ver_required;
+ 
++      if (ctx->prog_type == TGSI_PROCESSOR_COMPUTE)
++         exts[n++] = "ARB_compute_shader";
+       if (ctx->shader_req_bits & SHADER_REQ_ENHANCED_LAYOUTS)
+-         emit_ext(glsl_strbufs, "ARB_enhanced_layouts", "require");
+-
+-      if (ctx->shader_req_bits & SHADER_REQ_SEPERATE_SHADER_OBJECTS)
+-         emit_ext(glsl_strbufs, "ARB_separate_shader_objects", "require");
+-
+-      if (ctx->shader_req_bits & SHADER_REQ_EXPLICIT_ATTRIB_LOCATION)
+-         emit_ext(glsl_strbufs, "ARB_explicit_attrib_location", "require");
+-
++         exts[n++] = "ARB_enhanced_layouts";
++      if (ctx->shader_req_bits & SHADER_REQ_SEPERATE_SHADER_OBJECTS)
++         exts[n++] = "ARB_separate_shader_objects";
++      if ((ctx->shader_req_bits & SHADER_REQ_EXPLICIT_ATTRIB_LOCATION) ||
++          (ctx->prog_type == TGSI_PROCESSOR_VERTEX && ctx->cfg->use_explicit_locations))
++         exts[n++] = "ARB_explicit_attrib_location";
+       if (ctx->shader_req_bits & SHADER_REQ_ARRAYS_OF_ARRAYS)
+-         emit_ext(glsl_strbufs, "ARB_arrays_of_arrays", "require");
+-
++         exts[n++] = "ARB_arrays_of_arrays";
+       if (ctx->prog_type == TGSI_PROCESSOR_TESS_CTRL ||
+           ctx->prog_type == TGSI_PROCESSOR_TESS_EVAL)
+-         emit_ext(glsl_strbufs, "ARB_tessellation_shader", "require");
+-
+-      if (ctx->prog_type == TGSI_PROCESSOR_VERTEX && ctx->cfg->use_explicit_locations)
+-         emit_ext(glsl_strbufs, "ARB_explicit_attrib_location", "require");
++         exts[n++] = "ARB_tessellation_shader";
+       if (ctx->prog_type == TGSI_PROCESSOR_FRAGMENT && fs_emit_layout(ctx))
+-         emit_ext(glsl_strbufs, "ARB_fragment_coord_conventions", "require");
+-
++         exts[n++] = "ARB_fragment_coord_conventions";
+       if (ctx->ubo_used_mask)
+-         emit_ext(glsl_strbufs, "ARB_uniform_buffer_object", "require");
+-
++         exts[n++] = "ARB_uniform_buffer_object";
+       if (ctx->num_cull_dist_prop || ctx->key->num_in_cull || ctx->key->num_out_cull)
+-         emit_ext(glsl_strbufs, "ARB_cull_distance", "require");
++         exts[n++] = "ARB_cull_distance";
+       if (ctx->ssbo_used_mask)
+-         emit_ext(glsl_strbufs, "ARB_shader_storage_buffer_object", "require");
+-
++         exts[n++] = "ARB_shader_storage_buffer_object";
+       if (ctx->num_abo) {
+-         emit_ext(glsl_strbufs, "ARB_shader_atomic_counters", "require");
+-         emit_ext(glsl_strbufs, "ARB_shader_atomic_counter_ops", "require");
++         exts[n++] = "ARB_shader_atomic_counters";
++         exts[n++] = "ARB_shader_atomic_counter_ops";
+       }
+-
+       for (uint32_t i = 0; i < ARRAY_SIZE(shader_req_table); i++) {
+          if (shader_req_table[i].key == SHADER_REQ_SAMPLER_RECT && ctx->glsl_ver_required >= 140)
+             continue;
+-
+-         if (ctx->shader_req_bits & shader_req_table[i].key) {
+-            emit_ext(glsl_strbufs, shader_req_table[i].string, "require");
++         if (ctx->shader_req_bits & shader_req_table[i].key)
++            exts[n++] = shader_req_table[i].string;
++      }
++
++      if (ctx->cfg->use_core_profile && ctx->prog_type != TGSI_PROCESSOR_COMPUTE) {
++         for (unsigned i = 0; i < n; i++) {
++            unsigned core = glsl_core_version(exts[i]);
++            if (core && core <= ctx->cfg->glsl_version && core > ver)
++               ver = core;
+          }
++      }
++
++      if (ctx->prog_type == TGSI_PROCESSOR_COMPUTE) {
++         emit_ver_ext(glsl_strbufs, "#version 330\n");
++      } else {
++         if (ver > 150)
++            emit_ver_extf(glsl_strbufs, "#version %d\n", ver);
++         else if (ctx->prog_type == TGSI_PROCESSOR_GEOMETRY ||
++             ctx->prog_type == TGSI_PROCESSOR_TESS_EVAL ||
++             ctx->prog_type == TGSI_PROCESSOR_TESS_CTRL ||
++             ver == 150)
++            emit_ver_ext(glsl_strbufs, "#version 150\n");
++         else if (ver == 140)
++            emit_ver_ext(glsl_strbufs, "#version 140\n");
++         else
++            emit_ver_ext(glsl_strbufs, "#version 130\n");
+       }
++
++      for (unsigned i = 0; i < n; i++) {
++         unsigned core = glsl_core_version(exts[i]);
++         if (ctx->cfg->use_core_profile && ctx->prog_type != TGSI_PROCESSOR_COMPUTE &&
++             core && core <= ver)
++            continue;
++         emit_ext(glsl_strbufs, exts[i], "require");
++      }
+    }
+ }
+ 

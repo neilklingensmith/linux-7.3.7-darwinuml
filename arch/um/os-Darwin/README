@@ -212,7 +212,8 @@ submit, transfers, fences) and the thread answers through a pipe the
 kernel reads from an IRQ.  Scanouts of 3D resources are read back into the
 VNC screen.  The guest gets OpenGL 4.1 core and compatibility and OpenGL
 ES 3.0 (3.1 would need compute shaders, which GL 4.1 lacks).
-virtio_gpu_um.virgl=0 on the command line turns 3D off (2D as before).
+3D is off by default (it has shown flicker on some Macs):
+virtio_gpu_um.virgl=1 on the command line turns it on for that machine.
 VGL_DEBUG=1 in the environment logs requests that fail.
 
 virglrenderer and libepoxy are built by build-darwin/scripts/build-virgl.sh
@@ -229,7 +230,7 @@ GDM under 3D: with no VTs, logind activates each new session at once, and
 the greeter, losing its DRM master in the middle of its fade-out
 animation, never finishes it, so login hangs.  The images' build scripts
 (arch-files.sh, gnome-files.sh) turn the greeter's animations off through
-dconf (/etc/dconf/db/gdm.d); older images need the same, or virgl=0.
+dconf (/etc/dconf/db/gdm.d); older images need the same to use 3D.
 
 Power button: SIGTERM to the UML process is a press of it (powerbtn.c,
 powerbtn_user.c): the guest powers off in order (orderly_poweroff(), so

@@ -24,8 +24,8 @@
  * shows the newer picture, which no guest can tell from a host that copied
  * later).
  *
- * 3D (CONFIG_UML_VIRTIO_GPU_3D, unless virtio_gpu_um.virgl=0 or the Mac
- * has no usable OpenGL): the device offers VIRTIO_GPU_F_VIRGL, and every
+ * 3D (CONFIG_UML_VIRTIO_GPU_3D, with virtio_gpu_um.virgl=1 on the command
+ * line, unless the Mac has no usable OpenGL): the device offers VIRTIO_GPU_F_VIRGL, and every
  * resource lives in virglrenderer, in the host program (virgl_user.h):
  * Mesa's virgl driver in the guest renders on the Mac's GPU.  A flush of
  * the scanout reads the shown part back into the VNC screen.  A command
@@ -71,9 +71,9 @@
 #define VGPU_CAPSET_MAX		4096
 
 #ifdef CONFIG_UML_VIRTIO_GPU_3D
-static bool vgpu_virgl_param = true;
+static bool vgpu_virgl_param;
 module_param_named(virgl, vgpu_virgl_param, bool, 0444);
-MODULE_PARM_DESC(virgl, "3D on the Mac's GPU, if it can (default: on)");
+MODULE_PARM_DESC(virgl, "3D on the Mac's GPU, if it can (default: off)");
 #endif
 
 struct vgpu_resource {

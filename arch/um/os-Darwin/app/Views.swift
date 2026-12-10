@@ -33,7 +33,7 @@ struct ContentView: View {
             } else {
                 VStack(spacing: 12) {
                     Text("No machine").font(.title2)
-                    Text("Add a UML disk image to start it.")
+                    Text("Add a Linux disk image (.img) to start it.")
                         .foregroundStyle(.secondary)
                     Button("Add Image…") { library.chooseImage() }
                 }

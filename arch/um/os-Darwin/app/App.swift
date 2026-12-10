@@ -13,7 +13,7 @@ struct UMLApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
-        Window("UML", id: "main") {
+        Window(Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "UML", id: "main") {
             ContentView()
                 .environmentObject(delegate.library)
         }

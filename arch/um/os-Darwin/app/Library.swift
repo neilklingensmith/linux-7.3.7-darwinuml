@@ -80,8 +80,8 @@ final class Library: ObservableObject {
 
     func chooseImage() {
         let panel = NSOpenPanel()
-        panel.title = "Choose a UML disk image"
-        panel.message = "A raw ext4 disk image with a Linux system for UML"
+        panel.title = "Choose a Linux disk image"
+        panel.message = "A disk image (.img) with a Linux system"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK {

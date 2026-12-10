@@ -63,6 +63,7 @@ CONFIG_INPUT_EVDEV=y
 # a display over VNC (vnc=); no fbdev: UML has no VTs for a console on it
 CONFIG_UML_VNC=y
 CONFIG_UML_VIRTIO_GPU=y
+# CONFIG_UML_VIRTIO_GPU_3D is not set
 # a directory of the host, mounted with mount -t hostfs
 CONFIG_HOSTFS=y
 # disk images as block devices (mount -o loop), and XFS

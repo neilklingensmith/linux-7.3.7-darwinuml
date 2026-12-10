@@ -176,6 +176,8 @@ struct SettingsForm: View {
                 }
                 TextField("Password", text: $machine.settings.vncPassword)
                 Toggle("Open when it starts", isOn: $machine.settings.openDisplay)
+                Toggle("Enable 3D Acceleration", isOn: $machine.settings.accel3D)
+                    .help("The guest renders with the Mac's GPU (OpenGL 4.1). Takes effect at the next start.")
             }
             Section("Shared Folder") {
                 HStack {

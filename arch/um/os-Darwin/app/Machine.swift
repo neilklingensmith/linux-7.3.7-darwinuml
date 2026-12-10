@@ -20,6 +20,9 @@ struct MachineSettings: Codable, Equatable {
     /// more arguments for the kernel's command line
     var extraArgs = ""
     var openDisplay = true
+    /// 3D on the Mac's GPU (virtio_gpu_um.virgl=1); off by default, as it
+    /// has shown flicker on some Macs
+    var accel3D = false
     /// a Mac directory shared with the guest (hostfs), "" for none
     var shareFolder = ""
     /// where the guest mounts it
@@ -42,6 +45,7 @@ struct MachineSettings: Codable, Equatable {
         forwards = try c.decodeIfPresent(String.self, forKey: .forwards) ?? d.forwards
         extraArgs = try c.decodeIfPresent(String.self, forKey: .extraArgs) ?? d.extraArgs
         openDisplay = try c.decodeIfPresent(Bool.self, forKey: .openDisplay) ?? d.openDisplay
+        accel3D = try c.decodeIfPresent(Bool.self, forKey: .accel3D) ?? d.accel3D
         shareFolder = try c.decodeIfPresent(String.self, forKey: .shareFolder) ?? d.shareFolder
         shareMount = try c.decodeIfPresent(String.self, forKey: .shareMount) ?? d.shareMount
         shareUID = try c.decodeIfPresent(String.self, forKey: .shareUID) ?? d.shareUID
@@ -232,6 +236,9 @@ final class Machine: ObservableObject, Identifiable {
             args += ["hostfs=\(dir)/share",
                      "systemd.mount-extra=none:\(settings.shareMount):hostfs:\(opts)"]
             append("UML.app: sharing \(share) at the guest's \(settings.shareMount)\n")
+        }
+        if settings.accel3D {
+            args.append("virtio_gpu_um.virgl=1")
         }
         args += settings.extraArgs.split(separator: " ").map(String.init)
         args.append("vec0:transport=unixgram,dst=\(dir)/net.sock,mac=\(Self.macAddress)")

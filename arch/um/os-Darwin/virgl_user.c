@@ -104,13 +104,28 @@ static void destroy_gl_context(void *cookie, virgl_renderer_gl_context ctx)
 {
 	if (ctx == share_ctx)
 		return;		/* the share group's root lives on */
-	if (CGLGetCurrentContext() == ctx)
+	if (CGLGetCurrentContext() == ctx) {
+		glFlush();
 		CGLSetCurrentContext(NULL);
+	}
 	CGLDestroyContext(ctx);
 }
 
+/*
+ * Apple's GL shows another context of the share group what one context did
+ * to a shared object (a texture a client drew, then composited by
+ * gnome-shell's context or read back for the screen) only once that context
+ * has flushed: virglrenderer, made for drivers that need no such flush,
+ * switches without one, so flush the context left here.
+ */
 static int make_current(void *cookie, int scanout, virgl_renderer_gl_context ctx)
 {
+	CGLContextObj cur = CGLGetCurrentContext();
+
+	if (cur == ctx)
+		return 0;
+	if (cur)
+		glFlush();
 	return CGLSetCurrentContext(ctx) ? -1 : 0;
 }
 
